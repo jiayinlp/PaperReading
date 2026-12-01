@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f6f4fa">
+  <title data-i18n="common.pageTitle">PaperReading · Personal paper library</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="localization" type="application/l10n" href="/locales/pdfjs.json">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" id="sidebar" data-i18n-label="library.nav">
+      <a class="brand" href="#" data-i18n-label="common.brandHome">
+        <span class="brand-icon" data-icon="library"></span>
+        <span><strong>PaperReading</strong><small data-i18n="library.personal">Personal paper library</small></span>
+      </a>
+      <nav class="navigation">
+        <div class="nav-group">
+          <div class="nav-label" data-i18n="library.name">Library</div>
+          <a class="nav-item" href="#" data-location="all"><span data-icon="layers"></span><span data-i18n="library.all">All papers</span><small id="total-count">0</small></a>
+          <a class="nav-item" href="#unfiled" data-location="unfiled"><span data-icon="inbox"></span><span data-i18n="library.unfiled">Unfiled</span><small id="unfiled-count">0</small></a>
+          <a class="nav-item" href="#discovery" data-location="discovery"><span data-icon="search"></span><span data-i18n="discovery.name">Daily discovery</span></a>
+          <a class="nav-item" href="#summaries" data-location="summaries"><span data-icon="sparkle"></span><span data-i18n="board.name">Summary board</span></a>
+        </div>
+        <div class="nav-group">
+          <div class="nav-label nav-folder-label"><span data-i18n="folder.folders">Folders</span><button class="icon-button small" id="new-folder" data-i18n-label="folder.new" data-i18n-title="folder.new" data-icon="plus"></button></div>
+          <div id="folder-tree"></div>
+        </div>
+      </nav>
+      <div class="sidebar-preferences">
+        <label class="locale-control">
+          <span data-icon="globe"></span>
+          <span class="sr-only" data-i18n="common.language">Language / 语言</span>
+          <select id="language-select" class="control">
+            <option value="en" lang="en">English</option>
+            <option value="zh-CN" lang="zh-CN">简体中文</option>
+          </select>
+        </label>
+      </div>
+      <div class="sidebar-footer">
+        <div class="connection-mark" data-icon="codex"></div>
+        <div class="connection"><strong id="connection-provider" data-i18n="model.service">Model service</strong><span id="connection-status" data-i18n="model.syncing">Syncing models…</span></div>
+        <button class="icon-button small" id="sync-models" data-i18n-label="model.sync" data-i18n-title="model.sync" data-icon="refresh"></button>
+      </div>
+    </aside>
+    <button class="backdrop" id="sidebar-backdrop" type="button" data-i18n-label="library.closeNav" hidden></button>
+    <main class="workspace">
+      <header class="topbar">
+        <button class="icon-button nav-toggle" id="toggle-sidebar" data-i18n-label="library.openNav" data-i18n-title="library.nav" data-icon="menu"></button>
+        <div class="breadcrumbs" id="breadcrumbs"></div>
+        <div class="topbar-actions">
+          <button class="button primary" id="import-button" type="button"><span data-icon="plus"></span><span data-i18n="import.addPapers">Add papers</span></button>
+        </div>
+      </header>
+      <section class="library" id="library-view" data-i18n-label="library.paperList">
+        <div class="library-heading">
+          <div>
+            <h1 id="library-title" data-i18n="library.all">All papers</h1>
+            <p id="library-count" aria-live="polite" data-i18n="library.loading">Loading library…</p>
+          </div>
+          <div id="folder-actions" class="row-actions"></div>
+        </div>
+        <div class="library-tools">
+          <div class="period-controls" data-i18n-label="date.filters">
+            <div class="segmented" id="periods"></div>
+            <button class="button quiet date-button" id="date-filter" type="button"><span data-icon="calendar"></span><span id="date-label" data-i18n="date.pick">Pick date</span></button>
+          </div>
+          <div class="list-controls">
+            <label class="search"><span data-icon="search"></span><input id="search" type="search" data-i18n-placeholder="library.searchPlaceholder" autocomplete="off" data-i18n-label="library.search"></label>
+            <button class="icon-button sort-button" id="sort" type="button" data-i18n-title="library.sortDescending" data-i18n-label="library.sort" data-icon="sort"></button>
+          </div>
+        </div>
+        <div id="selection-bar"></div>
+        <div id="paper-list"></div>
+        <section id="review-view" class="review-view" data-i18n-label="review.name" hidden></section>
+      </section>
+      <section class="library task-view" id="discovery-view" data-i18n-label="discovery.name" hidden></section>
+      <section class="library task-view" id="summary-board-view" data-i18n-label="board.fullName" hidden></section>
+      <section class="library task-view" id="synthesis-view" data-i18n-label="synthesis.name" hidden></section>
+      <section class="reader" id="reader-view" data-i18n-label="reader.name" hidden>
+        <div class="reader-toolbar">
+          <div class="reader-tabs" id="reader-tabs"></div>
+          <div class="reader-actions" id="reader-actions"></div>
+        </div>
+        <div class="reader-split" id="reader-split">
+          <div class="reading-scroll" id="reading-scroll">
+            <div id="paper-card" class="paper-card"></div>
+            <div id="pdf-pane" class="pdf-pane" hidden></div>
+          </div>
+          <aside class="chat-panel" id="chat-panel" data-i18n-label="chat.name" hidden>
+            <header class="chat-heading">
+              <span class="chat-mark" data-icon="bubble"></span><h2 data-i18n="chat.name">Paper chat</h2>
+              <button class="icon-button small" id="close-chat" data-i18n-label="chat.close" data-i18n-title="chat.close" data-icon="close"></button>
+            </header>
+            <div id="session-toolbar" class="session-toolbar"></div>
+            <div id="messages" class="messages" role="log" data-i18n-label="chat.messages"></div>
+            <form id="chat-form" class="chat-form">
+              <div id="chat-citations" class="chat-citations" hidden></div>
+              <label class="sr-only" for="question" data-i18n="chat.questionLabel">Question about this paper</label>
+              <textarea id="question" name="question" rows="2" maxlength="16000" data-i18n-placeholder="chat.prompt"></textarea>
+              <div class="composer-controls">
+                <div id="chat-model"></div>
+                <button id="send" class="icon-button send-button" type="submit" data-i18n-label="chat.send" data-i18n-title="chat.send" data-icon="arrow-up"></button>
+                <button id="stop" class="icon-button send-button" type="button" data-i18n-label="chat.stop" data-i18n-title="chat.stop" data-icon="stop" hidden></button>
+              </div>
+              <p class="composer-error" id="chat-error" role="alert" hidden></p>
+            </form>
+          </aside>
+        </div>
+      </section>
+    </main>
+  </div>
+  <dialog id="dialog" class="dialog"></dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

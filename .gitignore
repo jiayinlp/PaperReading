@@ -1,0 +1,10 @@
+.paperreading/
+node_modules/
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pdf
+*.sqlite3
+*.sqlite3-*
+/dist/
