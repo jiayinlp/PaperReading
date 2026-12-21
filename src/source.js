@@ -4,6 +4,7 @@ import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { setTimeout as pause } from 'node:timers/promises';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
+import { firstDate, publicationFallback } from './publication.js';
 import { AppError, label, paperTitleKey, requireValue } from './util.js';
 
 const pdfLimit = 100 * 1024 ** 2;
@@ -257,6 +258,9 @@ export function readLanding(html) {
   const doi = first('citation_doi', 'prism.doi', 'dc.identifier.doi');
   return {
     title: first('citation_title', 'dc.title', 'eprints.title') || article?.headline || article?.name,
+    publishedAt: firstDate(first('citation_publication_date'), first('citation_date'), article?.datePublished,
+      first('prism.publicationdate'), first('article:published_time'), first('dcterms.issued'),
+      first('dc.date.issued'), first('citation_online_date'), first('dc.date'), first('dcterms.date')),
     pageTitle: first('og:title') || htmlText(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]),
     authors: authors.length ? authors : [...schemaAuthors(article?.author), ...namedAuthors(meta.get('dc.creator') || [])],
     authorDetails: schemaAuthors(article?.author),
@@ -278,6 +282,8 @@ async function crossref(doi, get) {
     return {
       title: htmlText(work.title?.[0]),
       doi: work.DOI,
+      publishedAt: firstDate(...[work.published, work['published-online'], work['published-print'], work.issued]
+        .map(date => date?.['date-parts']?.[0])),
       abstract: htmlText(work.abstract).replace(/^abstract\s*[:：]?\s*/i, ''),
       authors: array(work.author).map(author => ({
         name: author.name || [author.given, author.family].filter(Boolean).join(' '),
@@ -295,11 +301,14 @@ async function reviewMetadata(id, get) {
   for (const base of ['https://api2.openreview.net', 'https://api.openreview.net']) {
     try {
       const { body } = await get(base + '/notes?id=' + encodeURIComponent(id), { limit: textLimit, timeout: 5_000 });
-      const content = JSON.parse(body.toString('utf8')).notes?.[0]?.content;
+      const note = JSON.parse(body.toString('utf8')).notes?.[0];
+      const content = note?.content;
       if (!content) continue;
       const field = name => content[name]?.value ?? content[name];
       return {
         title: field('title'),
+        publishedAt: Number.isSafeInteger(note.pdate) && note.pdate > 0 && note.pdate <= 8.64e15 ?
+          firstDate(new Date(note.pdate).toISOString()) : null,
         abstract: field('abstract'),
         authors: namedAuthors(array(field('authors'))),
         affiliations: affiliationNames(field('affiliations')),
@@ -365,7 +374,12 @@ export async function downloadPaper(source, get = fetchResource, allowFallback =
     primary = 'https://arxiv.org/pdf/' + source.arxiv;
     canonical = 'https://arxiv.org/abs/' + source.arxiv;
     catalog = get(canonical, { limit: textLimit, timeout: 12_000 })
-      .then(resource => readLanding(resource.body.toString('utf8'))).catch(() => ({}));
+      .then(resource => {
+        const html = resource.body.toString('utf8');
+        const data = readLanding(html);
+        data.publishedAt = firstDate(html.match(/\bSubmitted on\s+(\d{1,2}\s+[a-z]+\s+\d{4})/i)?.[1], data.publishedAt);
+        return data;
+      }).catch(() => ({}));
   }
   if (source.review) {
     primary = 'https://openreview.net/pdf?id=' + source.review;
@@ -407,7 +421,9 @@ export async function downloadPaper(source, get = fetchResource, allowFallback =
   if (allowFallback && !source.arxiv) {
     const reference = metadata.find(record => paperTitleKey(record.title));
     if (reference) {
-      const combine = copy => ({ ...copy, canonical, doi: doi || copy.doi, aliases: [...aliases, ...copy.aliases], metadata: [...metadata, ...copy.metadata] });
+      // A fallback PDF can be an earlier preprint. Keep the original publication's date.
+      const combine = copy => ({ ...copy, canonical, doi: doi || copy.doi, aliases: [...aliases, ...copy.aliases],
+        metadata: [...metadata, ...copy.metadata.map(record => ({ ...record, publishedAt: null }))] });
       for (const link of (landing.paperLinks || []).slice(0, 3)) {
         try {
           const alternate = identifySource(webURL(link, resource?.url || canonical).href);
@@ -497,7 +513,7 @@ function pdfNames(author, page, title) {
   return namedAuthors(candidates);
 }
 
-export function makeMetadata(download, extracted) {
+export function makeMetadata(download, extracted, candidate) {
   const { pages = [], title: documentTitle, author } = extracted || {};
   const usableTitle = value => typeof value === 'string' && value.trim().length > 2 &&
     !/^(?:untitled|openreview|article|document|arxiv(?:\.org)?|microsoft word)(?:\s*[|:]|$)/i.test(value.trim());
@@ -534,5 +550,7 @@ export function makeMetadata(download, extracted) {
   const affiliations = uniqueLabels([...download.metadata.flatMap(data => data.affiliations || []), ...extractedAffiliations])
     .filter(item => !linked.has(nameKey(item))).slice(0, 35);
   const abstract = (download.metadata.find(data => typeof data.abstract === 'string' && data.abstract.trim())?.abstract || pdfAbstract(pages)).trim().slice(0, 25_000);
-  return { title, authors, affiliations, abstract };
+  const publishedAt = firstDate(...download.metadata.map(data => data.publishedAt)) ||
+    publicationFallback(download.canonical, pages[0], candidate);
+  return { title, authors, affiliations, abstract, ...(publishedAt && { publishedAt }) };
 }

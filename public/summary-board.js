@@ -44,7 +44,7 @@ export class SummaryBoard {
       }));
     this.kinds = new Map();
     const categories = el('div', { class: 'segmented', role: 'group', 'aria-label': t('board.taskTypes') },
-      [['all', t('board.allTasks')], ['paper', t('board.paperTask')], ['synthesis', t('board.synthesisTask')]].map(([value, label]) => {
+      [['all', t('board.allTasks')], ['paper', t('board.paperTask')], ['synthesis', t('board.synthesisTask')], ['personal', t('personal.board')]].map(([value, label]) => {
         const control = el('button', { type: 'button', class: 'segment', onclick: () => {
           this.kind = value;
           this.page = 1;
@@ -114,8 +114,9 @@ export class SummaryBoard {
 
   row(task, expanded) {
     const { synthesisId, paperId, title, paperCount, comment, createdAt, error } = task;
-    const type = synthesisId ? [modeLabel(task.mode), t('common.paperCount', { count: paperCount })].join(' · ') : t('board.paperTask');
-    const href = synthesisId ? '#synthesis/' + synthesisId : '#paper/' + paperId;
+    const type = task.mode === 'profile' ? t('profile.title') : task.mode === 'insight' ?
+      t('personal.title') + ' · ' + task.profileKey.slice(0, 6) : synthesisId ? [modeLabel(task.mode), t('common.paperCount', { count: paperCount })].join(' · ') : t('board.paperTask');
+    const href = task.mode === 'profile' ? '#profile/' + synthesisId : task.insightPaperId ? '#paper/' + task.insightPaperId : synthesisId ? '#synthesis/' + synthesisId : '#paper/' + paperId;
     const action = task.canRetry ? button(t('common.retry'), 'refresh', async () => {
       action.disabled = true;
       try { await this.options.retry(task); } finally { action.disabled = false; }
@@ -200,7 +201,7 @@ export function renderSynthesis(host, group, options) {
   const { focus, papers, result, status, error } = group;
   const title = focus || t('synthesis.titleCount', { count: papers.length });
   const heading = el('header', { class: 'library-heading synthesis-heading' }, el('div', {},
-    el('h1', {}, title), el('p', {}, modeLabel(group.mode), ' · ', t('common.paperCount', { count: papers.length }),
+    el('h1', {}, title), el('p', {}, modeLabel(group.mode), group.profile?.key ? ' · ' + t('profile.title') + ' ' + group.profile.key.slice(0, 6) : '', ' · ', t('common.paperCount', { count: papers.length }),
       group.screenId ? el('a', { class: 'screen-back', href: '#synthesis/' + group.screenId }, t('synthesis.backScreen')) : null)),
     badge(status));
   const reference = number => {

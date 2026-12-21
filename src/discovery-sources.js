@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { fetchResource, identifySource, queryArxiv } from './source.js';
+import { mixRanked, preferenceSeeds, scorer } from './recommendations.js';
 import { AppError, cleanError, label, paperTitleKey, requireValue } from './util.js';
 
 const stopWords = new Set(('a an and are as at based be by can for from how in into is it its new of on or '
@@ -32,20 +33,22 @@ function descriptiveTitle(title) {
   return label(subtitle.length > 28 ? subtitle : title, 250);
 }
 
-export function discoveryProfile(papers, topic) {
+export function discoveryProfile(papers, topic, saved = null) {
   const liked = papers.filter(paper => paper.reaction === 'like');
   const disliked = papers.filter(paper => paper.reaction === 'dislike');
-  const seeds = (liked.length ? liked : papers.filter(paper => !paper.reaction)).slice(0, 16).map(paper => descriptiveTitle(paper.title));
+  const seeds = (liked.length ? liked : papers.filter(paper => !paper.reaction).slice(0, 16)).map(paper => descriptiveTitle(paper.title));
   const queries = [];
   for (const title of seeds) {
     const seed = terms(title);
     if (seed.size && queries.every(query => coverage(seed, terms(query)) < .6)) queries.push(title);
     if (queries.length === 3) break;
   }
-  requireValue(topic || queries.length, '请填写调研主题，或为库中的相关论文标记 Like。');
+  const query = topic || saved?.query;
+  requireValue(query || queries.length, '请填写调研主题，或为库中的相关论文标记 Like。');
   return { liked: liked.length, disliked: disliked.length, positiveTitles: seeds,
-    negativeTitles: disliked.slice(0, 24).map(paper => descriptiveTitle(paper.title)),
-    queries: topic ? [topic] : queries, fallbackQueries: queries };
+    negativeTitles: disliked.map(paper => descriptiveTitle(paper.title)),
+    publicQuery: query || '', mix: saved?.mix, fields: saved?.fields,
+    queries: query ? [query] : queries, fallbackQueries: queries };
 }
 
 function sources(links) {
@@ -90,32 +93,39 @@ function openAlexCandidate(work, index) {
 export function rankDiscoveries(candidates, papers, profile, topic, day) {
   const existingTitles = new Set(papers.map(paper => paperTitleKey(paper.title)));
   const existingIds = new Set(papers.flatMap(paper => identities([paper.sourceUrl, paper.pdfUrl, paper.doi])));
-  const positive = profile.positiveTitles.map(terms);
-  const negative = profile.negativeTitles.map(terms);
-  const focus = terms(topic);
+  const signals = preferenceSeeds(papers);
+  const score = scorer({ positive: [...profile.positiveTitles, ...signals.positive],
+    negative: [...profile.negativeTitles, ...signals.negative], fields: profile.fields,
+    topic: topic || profile.publicQuery || '' });
   const ranked = candidates.flatMap(candidate => {
     const titleKey = paperTitleKey(candidate.title);
     const ids = candidate.identities || identities(candidate.links);
     if (!titleKey || existingTitles.has(titleKey) || ids.some(id => existingIds.has(id))) return [];
-    const content = terms(candidate.title + ' ' + (candidate.abstract || '').slice(0, 2000));
-    const liked = Math.max(0, ...positive.map(seed => coverage(seed, content)));
-    const disliked = Math.max(0, ...negative.map(seed => coverage(seed, content)));
+    // Daily discovery screens the abstract locally before any PDF or model call.
+    if (profile.mix && !candidate.abstract?.trim()) return [];
     const age = (Date.parse(day) - Date.parse(candidate.publishedAt)) / 86_400_000;
     const recent = Number.isFinite(age) && age >= 0 ? Math.max(0, 1 - age / 1100) * .16 : 0;
-    const score = .5 / (1 + (candidate.rank || 0) / 9) + liked * (profile.liked ? 1.45 : .6) -
-      disliked * 1.65 + coverage(focus, content) * (topic ? 1.05 : 0) + recent;
-    return [{ candidate, titleKey, ids, score }];
+    const evaluated = score(candidate, .5 / (1 + (candidate.rank || 0) / 9) + recent);
+    // Allow a cross-language match from semantic search, but never promote
+    // an unrelated keyword result solely because the source ranked it high.
+    const crossLanguage = /\p{Script=Han}/u.test(topic || profile.publicQuery || profile.queries[0]) !==
+      /\p{Script=Han}/u.test(candidate.title);
+    if (!evaluated.relevance && !evaluated.negative && candidate.provider === 'OpenAlex' && crossLanguage && candidate.rank < 4) {
+      evaluated.reason = { category: 'related', matches: [], source: 'search' };
+    }
+    return [{ candidate, titleKey, ids, ...evaluated }];
   }).sort((left, right) => right.score - left.score);
 
   const results = [];
-  for (const { candidate, titleKey, ids } of ranked) {
+  for (const { candidate, titleKey, ids, reason, score: evaluatedScore } of ranked) {
     if (existingTitles.has(titleKey) || ids.some(id => existingIds.has(id))) continue;
     existingTitles.add(titleKey);
     for (const id of ids) existingIds.add(id);
     const { title, links, publishedAt, provider } = candidate;
-    results.push({ title, links, publishedAt, provider });
+    results.push({ title, links, publishedAt, provider, reason, score: evaluatedScore });
   }
-  return results;
+  const selected = profile.mix ? mixRanked(results, profile.mix) : results;
+  return selected.map(({ score, ...candidate }) => candidate);
 }
 
 let lastOpenAlex = 0;
@@ -168,7 +178,9 @@ export async function searchDiscoveries({ profile, papers, topic, day, target, s
     }
   }
   let ranked = rankDiscoveries(candidates, papers, profile, topic, day);
-  if (ranked.length < target * 2) {
+  const missingCategory = Object.entries(profile.mix || {}).some(([key, weight]) =>
+    weight * target >= 50 && !ranked.some(row => row.reason.category === key));
+  if (ranked.length < target * 2 || missingCategory) {
     try {
       const preprints = await searchPreprints([...profile.queries, ...profile.fallbackQueries], signal, get);
       if (preprints) {
@@ -182,5 +194,6 @@ export async function searchDiscoveries({ profile, papers, topic, day, target, s
     }
   }
   if (!searched) throw new AppError('公开论文检索暂时失败。' + [...warnings].join(' '), 502);
-  return { candidates: ranked.slice(0, target * 3 + 5), warnings: [...warnings] };
+  return { candidates: ranked.slice(0, target * 3 + 5), warnings: [...warnings],
+    screened: candidates.filter(c => c.abstract?.trim()).length, missing: candidates.filter(c => !c.abstract?.trim()).length };
 }

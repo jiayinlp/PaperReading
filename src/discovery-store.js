@@ -17,6 +17,7 @@ function mapRun(row) {
     model: row.model, effort: row.effort, tier: row.tier, language: row.language, createdAt: row.created_at, finishedAt: row.finished_at,
     error: row.error, warnings: json(row.warnings, []), folderId: row.folder_id,
     imported: row.imported, failed: row.failed, duplicates: row.duplicates, candidates: row.candidates,
+    insights: !!profile.interpret, screened: profile.screened, missing: profile.missing, mix: profile.mix,
     liked: profile.liked, disliked: profile.disliked, queries: profile.queries || [] };
 }
 
@@ -24,7 +25,9 @@ export class DiscoveryStore {
   constructor(library) { this.library = library; }
 
   papers() {
-    return this.library.all('SELECT title, reaction, doi, source_url AS sourceUrl, pdf_url AS pdfUrl FROM papers ORDER BY added_at DESC, rowid DESC');
+    return this.library.all(`SELECT p.title, p.reaction, p.preference_note AS preferenceNote, p.doi, p.source_url AS sourceUrl,
+      p.pdf_url AS pdfUrl, substr(s.approach,1,320) AS approach FROM papers p LEFT JOIN summaries s ON p.summary_id=s.id
+      ORDER BY p.added_at DESC, p.rowid DESC`);
   }
 
   interrupted() {
@@ -58,7 +61,7 @@ export class DiscoveryStore {
       ) WHERE c.run_id = ? AND c.status <> 'pending' ORDER BY c.position
     `, id).map(row => {
       const record = json(row.record, {});
-      return { title: record.title, source: record.links?.[0], provider: record.provider, publishedAt: record.publishedAt,
+      return { title: record.title, reason: record.reason, source: record.links?.[0], provider: record.provider, publishedAt: record.publishedAt,
         status: row.status, paperId: row.paper_id, summaryStatus: row.summary_status, error: row.error };
     });
     return { ...mapRun(run), items };
@@ -98,11 +101,13 @@ export class DiscoveryStore {
     });
   }
 
-  saveCandidates(id, candidates, warnings) {
+  saveCandidates(id, candidates, warnings, screened, missing) {
     this.library.transaction(() => {
       const insert = this.library.db.prepare('INSERT INTO discovery_candidates (run_id, position, record) VALUES (?, ?, ?)');
       candidates.forEach((record, position) => insert.run(id, position, JSON.stringify(record)));
-      this.library.run("UPDATE discovery_runs SET status = 'collecting', warnings = ? WHERE id = ?", JSON.stringify(warnings), id);
+      const profile = json(this.details(id).profile, {});
+      this.library.run("UPDATE discovery_runs SET status = 'collecting', warnings = ?, profile = ? WHERE id = ?",
+        JSON.stringify(warnings), JSON.stringify({ ...profile, screened, missing }), id);
     });
   }
 
@@ -129,6 +134,8 @@ export class DiscoveryStore {
     }
     this.library.run('INSERT OR IGNORE INTO paper_folders VALUES (?, ?)', paperId, folderId);
     const jobId = this.library.insertSummaryJob({ paperId }, run);
+    const { interpret } = json(run.profile, {});
+    if (interpret) this.library.insertInsight(paperId, interpret, run);
     const written = this.library.run(`
       UPDATE discovery_candidates SET status = 'imported', paper_id = ?, job_id = ?, error = NULL
       WHERE run_id = ? AND position = ? AND status = 'pending'

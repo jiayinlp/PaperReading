@@ -39,7 +39,7 @@ export class Importer {
     return { paper: this.library.paper(result.id), existing: result.existing, similarId: result.similarId ?? null };
   }
 
-  async collect(source, expectedTitle, { signal, allowFallback = true, onNew } = {}) {
+  async collect(source, expectedTitle, { signal, allowFallback = true, candidate, onNew } = {}) {
     const get = signal ? (url, options) => (this.get || fetchResource)(url, { ...options, signal }) : this.get;
     const download = await downloadPaper(source, get, allowFallback);
     signal?.throwIfAborted();
@@ -54,7 +54,7 @@ export class Importer {
       await writeFile(temporary, download.bytes, { mode: 0o600, flag: 'wx' });
       const extracted = await this.extract(temporary, this.library.directory).catch(() => null);
       signal?.throwIfAborted();
-      const metadata = makeMetadata(download, extracted);
+      const metadata = makeMetadata(download, extracted, candidate);
       checkTitle(metadata.title, expectedTitle);
       return this.library.registerPaper(download, digest, metadata, extracted, temporary, onNew);
     } finally {

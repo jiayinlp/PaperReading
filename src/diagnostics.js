@@ -2,6 +2,17 @@ import { interpolate } from '../public/localization.js';
 
 // Stored job errors keep their original text. Translate known messages only when they are displayed.
 const english = new Map([
+  ['请填写有效的发表时间，例如 2025、2025-06 或 2025-06-18。', 'Enter a valid publication date such as 2025, 2025-06 or 2025-06-18.'],
+  ['请先填写并保存研究画像。', 'Fill out and save your research profile first.'],
+  ['研究画像已更新，请刷新后确认。', 'Your profile has changed. Refresh and confirm the new version.'],
+  ['画像建议格式有误，请重试。', 'The model returned an invalid profile draft. Try again.'],
+  ['每项画像最多 800 字。', 'Each profile field can contain up to 800 characters.'],
+  ['三类推荐比例必须为整数且合计 100%。', 'Use whole percentages adding up to 100%.'],
+  ['没有可用于整理画像的阅读记录。', 'There are no reading signals for a profile draft yet.'],
+  ['个性化解读格式有误，请重试。', 'The model returned invalid personal insights. Try again.'],
+  ['请从研究画像页面重新整理。', 'Request a new draft from Research profile.'],
+  ['阅读记录已变化，请从研究画像页面重新整理。', 'Reading signals have changed. Request a new draft from Research profile.'],
+  ['偏好原因最多 600 字。', 'A rating note can contain up to 600 characters.'],
   ['归纳方式有误。', 'Invalid synthesis mode.'],
   ['所选论文都没有摘要，请先补充摘要。', 'None of these papers have abstracts. Add abstracts before screening.'],
   ['精读需要可提取文字的 PDF，请调整入选列表。', 'Close reading requires PDFs with extractable text. Adjust the shortlist.'],

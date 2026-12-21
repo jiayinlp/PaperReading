@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { dayKey, periodBounds } from '../public/calendar.js';
+import { savedProfile, snapshot } from './profile.js';
 import { DiscoveryStore } from './discovery-store.js';
 import { discoveryProfile, searchDiscoveries } from './discovery-sources.js';
 import { AppError, cleanError, json, requireValue } from './util.js';
@@ -24,16 +25,23 @@ export class Discovery {
 
   dashboard() {
     const snapshot = this.store.dashboard(dayKey(this.clock(), this.timezone));
-    return { ...snapshot, timezone: this.timezone, schedule: this.schedule(snapshot.day, snapshot.today) };
+    const preferences = savedProfile(this.library);
+    return { ...snapshot, profileReady: Object.values(preferences.fields).some(Boolean), query: preferences.query,
+      mix: preferences.mix, timezone: this.timezone, schedule: this.schedule(snapshot.day, snapshot.today) };
   }
 
   run(id) { return this.store.contents(id); }
 
-  async settings({ topic, model, effort, fast, language }) {
+  async settings({ topic, model, effort, fast, language, insights = false }) {
     requireValue(typeof model === 'string' && !!model.trim(), '请选择总结模型。');
     requireValue(effort === null || typeof effort === 'string', '请选择思考强度。');
     requireValue(typeof fast === 'boolean', '请选择标准或 Fast。');
-    const profile = discoveryProfile(this.store.papers(), topic);
+    const saved = savedProfile(this.library);
+    const profile = discoveryProfile(this.store.papers(), topic, saved);
+    if (insights) {
+      profile.interpret = snapshot(saved);
+      requireValue(profile.interpret, '请先填写并保存研究画像。', 409);
+    }
     const choice = await this.research.choice({ model, effort, fast, language, explicitEffort: true });
     return { profile, choice };
   }
@@ -126,7 +134,7 @@ export class Discovery {
           target: run.target, signal,
         });
         signal.throwIfAborted();
-        this.store.saveCandidates(id, result.candidates, result.warnings);
+        this.store.saveCandidates(id, result.candidates, result.warnings, result.screened, result.missing);
       }
       run = this.store.details(id);
       while (run.imported < run.target) {
@@ -159,7 +167,7 @@ export class Discovery {
     for (const link of candidate.links) {
       if (deadline.aborted) break;
       try {
-        return await this.importer.add(link, null, candidate.title, { allowFallback: false, signal: deadline,
+        return await this.importer.add(link, null, candidate.title, { allowFallback: false, signal: deadline, candidate,
           onNew: (paperId, metadata, extracted) => this.store.imported(run, candidate.position, paperId, metadata, extracted) });
       } catch (failure) { error = failure; }
     }

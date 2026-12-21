@@ -1,3 +1,4 @@
+import { reasonLine } from './personal.js';
 import { dateLabel } from './calendar.js';
 import { locale, t } from './i18n.js';
 import { button, el, field, icon, safeURL } from './ui.js';
@@ -45,10 +46,11 @@ class DiscoveryFields {
       try { await this.options.syncModels(); } finally { this.sync.disabled = false; }
     }, { kind: 'quiet' });
     this.catalogNotice = el('div', { class: 'discovery-catalog-notice', role: 'status', hidden: true }, this.catalogMessage, this.sync);
+    this.insights = el('input', { type: 'checkbox' });
     this.node = el('fieldset', { class: 'discovery-form-fields' },
       el('div', { class: 'discovery-scope-fields' }, topicField, field(t('discovery.limit'), this.target)),
       el('div', { class: 'discovery-model-fields' }, field(t('model.summary'), this.model), field(t('model.reasoning'), this.effort), this.speed),
-      this.catalogNotice);
+      el('label', { class: 'confirm-line' }, this.insights, el('span', {}, t('personal.discovery'))), this.catalogNotice);
   }
 
   requireTopic(required) {
@@ -86,12 +88,13 @@ class DiscoveryFields {
   }
 
   values() {
-    return { topic: this.topic.value, target: Number(this.target.value), model: this.model.value,
+    return { topic: this.topic.value, insights: this.insights.checked, target: Number(this.target.value), model: this.model.value,
       effort: this.effort.value === 'default' ? null : this.effort.value,
       fast: this.fast.checked ? true : this.standard.checked ? false : undefined };
   }
 
-  fill({ topic = '', target = 5, model, effort, fast } = {}) {
+  fill({ topic = '', target = 5, model, effort, fast, insights = false } = {}) {
+    this.insights.checked = insights;
     this.topic.value = topic;
     this.target.value = target >= 1 && target <= Number(this.target.max) ? target : 5;
     this.model.value = this.models?.has(model) ? model : '';
@@ -132,7 +135,7 @@ export class DailyDiscoveryView {
       el('h2', { id: 'discovery-preferences-title' }, t('discovery.basis')),
       el('div', { class: 'discovery-ratings' },
         el('span', {}, icon('heart'), t('reaction.like'), this.likes), el('span', {}, icon('close'), t('reaction.dislike'), this.dislikes)),
-      this.basis);
+      this.basis, el('a', { class: 'profile-link', href: '#profile' }, t('profile.title'), icon('arrow')));
     this.schedulePanel = el('section', { class: 'discovery-schedule', 'aria-labelledby': 'discovery-schedule-title', hidden: true });
     this.history = el('div', { class: 'discovery-history' });
     host.append(el('header', { class: 'library-heading' },
@@ -189,7 +192,8 @@ export class DailyDiscoveryView {
     const { schedule = {}, timezone, ratings } = this.snapshot;
     const startTime = el('input', { class: 'control', type: 'time', required: true, value: schedule.time || '09:00', autofocus: true });
     const fields = new DiscoveryFields(this.options);
-    fields.requireTopic(ratings.total === ratings.disliked);
+    fields.requireTopic(ratings.total === ratings.disliked && !this.snapshot.query);
+    fields.insights.disabled = !this.snapshot.profileReady;
     fields.setCatalog(this.catalog);
     fields.fill(schedule.time ? schedule : this.fields.values());
     this.scheduleFields = fields;
@@ -230,7 +234,7 @@ export class DailyDiscoveryView {
         t('discovery.scheduleHint')),
       schedule.enabled ? el('p', { class: 'discovery-basis discovery-schedule-settings' },
         [this.options.modelName(schedule.model), schedule.effort ? t('model.effortDisplay', { level: this.options.effortName(schedule.effort) }) : '',
-          schedule.fast ? 'Fast' : t('common.standard'), t('discovery.scheduleLimit', { count: schedule.target })].filter(Boolean).join(' · ')) : null,
+          schedule.fast ? 'Fast' : t('common.standard'), t('discovery.scheduleLimit', { count: schedule.target }), schedule.insights ? t('personal.title') : ''].filter(Boolean).join(' · ')) : null,
       schedule.error ? el('p', { class: 'form-error' }, schedule.error) : null,
       el('div', { class: 'discovery-schedule-actions' },
         button(schedule.time ? t('discovery.editSchedule') : t('discovery.configureSchedule'), 'edit', () => this.editSchedule(), { kind: 'quiet' }),
@@ -281,9 +285,13 @@ export class DailyDiscoveryView {
     this.preferences.hidden = false;
     this.likes.textContent = liked;
     this.dislikes.textContent = disliked;
-    const requiresTopic = total === disliked;
+    const requiresTopic = total === disliked && !snapshot.query;
+    this.fields.insights.disabled = !snapshot.profileReady;
+    if (!snapshot.profileReady) this.fields.insights.checked = false;
     this.basis.textContent = liked ? t('discovery.reactionHint') :
       requiresTopic ? t('discovery.topicRequired') : t('discovery.libraryHints');
+    if (snapshot.profileReady || snapshot.query) this.basis.textContent = t('rec.mix', snapshot.mix) +
+      (snapshot.query ? ' · ' + snapshot.query : '');
     this.fields.requireTopic(requiresTopic);
     this.renderSchedule(snapshot);
     this.updateSubmit();
@@ -304,7 +312,7 @@ export class DailyDiscoveryView {
       button(t('discovery.resume'), 'refresh', event => this.resume(run, event.currentTarget), { kind: 'quiet' }) : null;
     const settings = [run.scheduled ? t('discovery.scheduledRun') : '', this.options.modelName(run.model),
       run.effort ? t('model.effortDisplay', { level: this.options.effortName(run.effort) }) : t('model.defaultEffort'),
-      run.tier !== 'default' ? 'Fast' : t('common.standardSpeed')].filter(Boolean).join(' · ');
+      run.tier !== 'default' ? 'Fast' : t('common.standardSpeed'), run.insights ? t('personal.title') : ''].filter(Boolean).join(' · ');
     const counters = [[t('discovery.candidates'), run.candidates], [t('discovery.added'), run.imported + ' / ' + run.target], [t('summary.generated'), summaries]];
     const alerts = [...run.warnings, run.error].filter(Boolean);
     this.results.replaceChildren(...[
@@ -314,6 +322,7 @@ export class DailyDiscoveryView {
         el('div', { class: 'discovery-run-actions' }, badge(discoveryStatus[run.status]), resume)),
         el('div', { class: 'discovery-counters' }, counters.map(([name, value]) => el('div', {},
           el('span', {}, name), el('strong', {}, value)))),
+        Number.isInteger(run.screened) ? el('p', { class: 'screen-stats' }, t('rec.screened', run)) : null,
         alerts.length ? el('ul', { class: 'discovery-alerts' }, alerts.map(line => el('li', {}, line))) : null,
         run.status === 'completed' && !imported.length ? el('p', { class: 'discovery-empty-result' },
           t('discovery.noResults')) : null),
@@ -335,6 +344,7 @@ export class DailyDiscoveryView {
       el('div', { class: 'discovery-paper-main' },
         href ? el('a', { class: 'summary-task-title', href, target: item.paperId ? null : '_blank', rel: 'noreferrer' }, item.title) :
           el('strong', {}, item.title),
+        reasonLine(item.reason),
         el('p', { class: item.error ? 'task-error' : 'metadata-empty' }, item.error || info)),
       item.summaryStatus ? badge(summaryStatus[item.summaryStatus] || summaryStatus.queued) : null);
   }

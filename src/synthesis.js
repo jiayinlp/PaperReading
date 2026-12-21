@@ -43,7 +43,9 @@ export function synthesisPrompt(papers, focus, language = 'zh-CN', readings = nu
       摘要: clip(paper.abstract, hasSummary ? Math.floor(perPaper * .4) : perPaper),
       已存总结: hasSummary ? {
         科学问题: clip(paper.scientific_question, Math.floor(perPaper * .23)),
-        解决思路: clip(paper.approach, Math.floor(perPaper * .37)),
+        解决思路: clip(paper.approach, Math.floor(perPaper * (paper.experiments || paper.limitations ? .17 : .37))),
+        核心实验: clip(paper.experiments, Math.floor(perPaper * .12)),
+        局限: clip(paper.limitations, Math.floor(perPaper * .08)),
       } : undefined,
       PDF摘录: clip(paper.page_excerpt, perPaper),
     };

@@ -1,3 +1,4 @@
+import { reasonLine } from './personal.js';
 import { t } from './i18n.js';
 import { button, el, icon } from './ui.js';
 import { readable } from './rich-text.js';
@@ -76,7 +77,17 @@ export class PaperReview {
         currentTarget.setAttribute('aria-expanded', String(!open));
       },
     }, icon('search'), t('review.filters'));
-    this.rail = el('div', { class: 'review-rail' }, nav, filters);
+    this.ranked = options.ranked;
+    this.ranking = new Map();
+    this.order = el('input', { type: 'checkbox', checked: this.ranked, onchange: async () => {
+      this.ranked = this.order.checked;
+      options.save('ranked', this.ranked);
+      if (this.ranked) await this.refreshRanking();
+      this.active = null;
+      options.render();
+    } });
+    this.rail = el('div', { class: 'review-rail' }, nav,
+      el('label', { class: 'review-order' }, this.order, t('rec.prioritize')), filters);
     this.remaining = el('span', { class: 'review-remaining', role: 'status' });
     this.revisit = button('', 'refresh', () => this.revisitSkipped(), { kind: 'quiet review-revisit' });
     this.stack = el('div', { class: 'review-stack' });
@@ -102,9 +113,21 @@ export class PaperReview {
     });
   }
 
+  async refreshRanking() {
+    if (!this.ranked) return;
+    const token = this.token = Symbol();
+    try {
+      const list = await this.options.api('/recommendations');
+      if (this.token !== token) return;
+      this.ranking = new Map(list.map((item, rank) => [item.id, { rank, reason: item.reason }]));
+    } catch (error) { this.options.onError(error); }
+  }
+
   render(papers, mode, loading) {
     const pending = papers.filter(paper => !paper.reaction);
     const queue = pending.filter(paper => !this.skipped.has(paper.id));
+    this.order.parentElement.hidden = mode !== 'browse';
+    if (this.ranked) queue.sort((a, b) => (this.ranking.get(a.id)?.rank ?? Infinity) - (this.ranking.get(b.id)?.rank ?? Infinity));
     this.skippedHere = pending.filter(paper => this.skipped.has(paper.id));
     const groups = { browse: queue, like: papers.filter(paper => paper.reaction === 'like'),
       dislike: papers.filter(paper => paper.reaction === 'dislike') };
@@ -117,7 +140,7 @@ export class PaperReview {
     this.mode = mode;
     this.revisit.lastChild.textContent = t('review.revisit', { count: this.skippedHere.length });
     this.revisit.hidden = !this.skippedHere.length;
-    const next = mode === 'browse' && (queue.find(paper => paper.id === this.active?.id) || queue[0]);
+    const next = mode === 'browse' && queue[0];
     this.deck.hidden = !next;
     this.results.hidden = !!next;
     if (next) {
@@ -125,7 +148,8 @@ export class PaperReview {
       this.remaining.textContent = t('review.remaining', { count: queue.length });
       this.controls.forEach(control => { control.disabled = this.saving.has(next.id); });
       this.stack.classList.toggle('has-next', queue.length > 1);
-      const version = next.id + ':' + (next.summaryId || next.summaryStatus);
+      const version = JSON.stringify([next.id, next.publishedAt, next.summaryId, next.summaryStatus, next.insightJobId, next.insightStatus,
+        this.ranked && this.ranking.get(next.id)?.reason]);
       if (this.mounted !== version) this.showCard(next, version);
       return;
     }
@@ -155,8 +179,11 @@ export class PaperReview {
     const scroll = el('div', { class: 'review-card-scroll', role: 'region', tabindex: '0', 'aria-label': t('review.body') },
       el('header', { class: 'review-card-head' },
         el('div', { class: 'review-card-meta' },
-          el('span', { class: 'review-card-source' }, icon('file'), this.options.sourceName(paper)),
+          el('div', { class: 'review-source-line' },
+            el('span', { class: 'review-card-source' }, icon('file'), this.options.sourceName(paper)),
+            this.options.publicationTime(paper)),
           el('a', { href, class: 'review-paper-open' }, t('reader.openPaper'), icon('arrow'))),
+        this.ranked && reasonLine(this.ranking.get(paper.id)?.reason),
         el('h2', { id: 'review-card-title', title: paper.title }, paper.title),
         paper.authors.length ? el('p', { class: 'review-byline' }, paper.authors.map(author => author.name).join(t('common.listSeparator'))) : null),
       tabs, body);
@@ -184,14 +211,19 @@ export class PaperReview {
     const content = tab => {
       summary.setAttribute('aria-pressed', String(tab === 'summary'));
       abstract.setAttribute('aria-pressed', String(tab === 'abstract'));
-      if (tab === 'abstract') {
+      personal.setAttribute('aria-pressed', String(tab === 'personal'));
+      this.contentTab = { id: paper.id, tab };
+      if (tab === 'personal') {
+        body.replaceChildren(this.options.personal(paper));
+      } else if (tab === 'abstract') {
         body.replaceChildren(...[
           units.length ? el('p', { class: 'review-units' }, units.join(' · ')) : null,
           el('p', { class: paper.abstract ? 'abstract-text' : 'metadata-empty' }, paper.abstract || t('reader.noAbstract')),
         ].filter(Boolean));
       } else if (paper.summary) {
         body.replaceChildren(summarySection(t('summary.question'), paper.summary.scientificQuestion),
-          summarySection(t('summary.approach'), paper.summary.approach));
+          ...['approach', 'experiments', 'limitations'].filter(key => paper.summary[key])
+            .map(key => summarySection(t('summary.' + key), paper.summary[key])));
       } else {
         const pending = ['queued', 'running'].includes(paper.summaryStatus);
         body.replaceChildren(el('div', { class: 'review-summary-empty' },
@@ -203,9 +235,10 @@ export class PaperReview {
     };
     const summary = button(t('summary.title'), 'sparkle', () => content('summary'), { kind: 'review-content-tab' });
     const abstract = button(t('review.originalAbstract'), 'file', () => content('abstract'), { kind: 'review-content-tab' });
-    tabs.replaceChildren(summary, abstract);
+    const personal = button(t('personal.title'), 'compass', () => content('personal'), { kind: 'review-content-tab' });
+    tabs.replaceChildren(summary, personal, abstract);
     tabs.hidden = false;
-    content(paper.summary ? 'summary' : 'abstract');
+    content(this.contentTab?.id === paper.id && this.contentTab.tab === 'personal' ? 'personal' : paper.summary ? 'summary' : 'abstract');
   }
 
   unmountCard() {
@@ -222,7 +255,7 @@ export class PaperReview {
   }
 
   showHistory(papers, mode) {
-    const key = JSON.stringify([mode, papers.map(paper => [paper.id, paper.title, paper.authors.map(author => author.name), this.saving.has(paper.id)])]);
+    const key = JSON.stringify([mode, papers.map(paper => [paper.id, paper.title, paper.publishedAt, paper.preferenceNote, paper.authors.map(author => author.name), this.saving.has(paper.id)])]);
     if (this.historyKey === key) return;
     this.historyKey = key;
     const other = mode === 'like' ? 'dislike' : 'like';
@@ -233,9 +266,13 @@ export class PaperReview {
         el('span', { class: 'review-history-icon ' + mode }, icon(mode === 'like' ? 'heart' : 'close')),
         el('div', { class: 'review-history-paper' },
           el('a', { href: '#paper/' + paper.id }, paper.title),
-          el('p', {}, paper.authors.slice(0, 3).map(author => author.name).join(t('common.listSeparator')) +
-            (paper.authors.length > 3 ? t('common.etAl') : '') || this.options.sourceName(paper))),
+          el('p', { class: 'review-source-line' },
+            el('span', {}, paper.authors.slice(0, 3).map(author => author.name).join(t('common.listSeparator')) +
+              (paper.authors.length > 3 ? t('common.etAl') : '') || this.options.sourceName(paper)),
+            this.options.publicationTime(paper)),
+          paper.preferenceNote ? el('p', { class: 'preference-note' }, paper.preferenceNote) : null),
         el('div', { class: 'review-history-actions' },
+          button(t('rec.reason'), 'edit', () => this.options.reason(paper), { kind: 'quiet', disabled }),
           button(label, other === 'like' ? 'heart' : 'close', () => this.choose(paper, other), { kind: 'quiet', disabled }),
           button(t('common.clearSelection'), null, () => this.choose(paper, null), { kind: 'review-undo', disabled })));
     })));
@@ -249,7 +286,6 @@ export class PaperReview {
   }
 
   revisitSkipped() {
-    this.active = this.skippedHere[0];
     for (const paper of this.skippedHere) this.skipped.delete(paper.id);
     this.options.saveSkips(this.skipped);
     this.options.render();

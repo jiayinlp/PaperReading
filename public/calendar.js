@@ -27,6 +27,13 @@ export function insidePeriod(day, range) {
   return !range || (day >= range[0] && day < range[1]);
 }
 
+export function publicationLabel(value, locale = 'zh-CN') {
+  if (!value) return '';
+  if (value.length === 4) return locale === 'zh-CN' ? value + '年' : value;
+  if (value.length === 7) return dateLabel('month', value + '-01', locale);
+  return dateLabel('day', value, locale);
+}
+
 export function dateLabel(grain, anchor, locale = 'zh-CN') {
   const month = grain === 'month';
   const key = locale + ':' + month;

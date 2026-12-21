@@ -10,6 +10,8 @@ import { Discovery } from './discovery.js';
 import { Importer } from './importer.js';
 import { Library } from './library.js';
 import { createModelProvider } from './model-provider.js';
+import { saveProfile, savedProfile, signals, snapshot } from './profile.js';
+import { recommendations } from './recommendations.js';
 import { Research } from './research.js';
 import { AppError, cleanError, paperTitleKey, requireValue } from './util.js';
 
@@ -30,6 +32,7 @@ const assets = new Map([
   ['/node_modules/katex/dist/katex.mjs', ['katex/dist/katex.mjs', 'text/javascript', 'node_modules']],
   ['/katex/katex.min.css', ['katex.min.css', 'text/css', 'node_modules/katex/dist']],
   ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
+  ['/personal.js', ['personal.js', 'text/javascript; charset=utf-8']],
   ['/review.js', ['review.js', 'text/javascript; charset=utf-8']],
   ['/summary-board.js', ['summary-board.js', 'text/javascript; charset=utf-8']],
   ['/daily-discovery.js', ['daily-discovery.js', 'text/javascript; charset=utf-8']],
@@ -98,9 +101,10 @@ function optionalText(value, limit, message) {
   return value?.trim() || '';
 }
 
-function discoverySettings({ topic, target = 5, ...settings }, language) {
+function discoverySettings({ topic, target = 5, insights = false, ...settings }, language) {
+  requireValue(typeof insights === 'boolean', '请求格式有误。');
   requireValue(Number.isInteger(target) && target >= 1 && target <= 10, '每次请选择收录 1 至 10 篇。');
-  return { topic: optionalText(topic, 300, '调研主题最多 300 字。'), target, language, ...choiceParams(settings) };
+  return { insights, topic: optionalText(topic, 300, '调研主题最多 300 字。'), target, language, ...choiceParams(settings) };
 }
 
 function localRequest(req) {
@@ -192,6 +196,22 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
       const vendor = read && route.match(pdfVendor);
       if (vendor) return await serveAsset(req, res, vendor[1], pdfVendorTypes[vendor[2]] || 'application/octet-stream', 'node_modules/pdfjs-dist');
       if (read && route === '/api/library') return respond({ timezone, ...library.list() });
+      if (read && route === '/api/profile') {
+        const { counts, suggestions } = signals(library);
+        const profile = savedProfile(library);
+        return respond({ ...profile, key: snapshot(profile)?.key ?? null, counts, suggestions, draft: library.latestDraft() });
+      }
+      if (patch && route === '/api/profile') return respond(saveProfile(library, await body(req)));
+      if (post && route === '/api/profile/draft') {
+        const { includeNotes = false, ...settings } = await body(req);
+        requireValue(typeof includeNotes === 'boolean', '请求格式有误。');
+        return respond(await research.draftProfile({ ...choiceParams(settings), language }, includeNotes), 202);
+      }
+      if (read && route === '/api/recommendations') return respond(recommendations(library));
+      if (post && route === '/api/insights') {
+        const { ids, profileKey, ...settings } = await body(req);
+        return respond(await research.interpret(selected(ids), { ...choiceParams(settings), language }, profileKey), 202);
+      }
       if (read && route === '/api/models') return respond(await research.catalog(url.searchParams.get('refresh') === '1'));
       if (read && route === '/api/discoveries') return respond(discovery.dashboard());
       if (post && route === '/api/discoveries') {
@@ -222,8 +242,8 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
         if (read && parts.length === 2) return respond(library.paper(paperId));
         if (patch && parts.length === 2) return respond(library.editPaper(paperId, await body(req)));
         if (patch && parts[2] === 'reaction' && parts.length === 3) {
-          const { reaction } = await body(req);
-          return respond(library.setReaction(paperId, reaction));
+          const { reaction, note } = await body(req);
+          return respond(library.setReaction(paperId, reaction, note));
         }
         if (read && parts[2] === 'pdf' && parts.length === 3) {
           return await servePdf(req, res, library.pdf(paperId), url.searchParams.has('download'));
@@ -255,7 +275,7 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
         return respond(library.saveFolder(await body(req), id(parts[1])));
       }
       if (post && route === '/api/summaries') {
-        const { ids: values, regenerate, ...settings } = await body(req);
+        const { ids: values, regenerate, profileKey, ...settings } = await body(req);
         const options = { ...choiceParams(settings), language };
         const ids = selected(values);
         const expected = Object.create(null);
@@ -264,7 +284,7 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
           expected[ids[0]] = id(regenerate.summaryId);
         }
         const comment = optionalText(regenerate?.comment, 4000, '重跑评语最多 4,000 字。');
-        return respond(await research.summarize(ids, options, expected, comment), 202);
+        return respond(await research.summarize(ids, options, expected, comment, profileKey), 202);
       }
       if (patch && route === '/api/summaries/speed') {
         const { ids, fast } = await body(req);
@@ -279,7 +299,7 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
         const kind = url.searchParams.get('kind') || 'all';
         const page = Number(url.searchParams.get('page') || 1);
         requireValue(['all', 'active', 'queued', 'running', 'completed', 'failed'].includes(status), '任务状态有误。');
-        requireValue(['all', 'paper', 'synthesis'].includes(kind) && Number.isInteger(page) && page >= 1 && page <= 100_000,
+        requireValue(['all', 'paper', 'synthesis', 'personal'].includes(kind) && Number.isInteger(page) && page >= 1 && page <= 100_000,
           '任务筛选参数有误。');
         return respond(library.summaryBoard({ status, kind, page, language }));
       }
@@ -293,12 +313,12 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
           settings: choiceParams(settings), comment: optionalText(comment, 4000, '重跑评语最多 4,000 字。') }), 202);
       }
       if (post && route === '/api/syntheses') {
-        const { ids: values, focus, mode = 'overview', screenId, screenResultId, ...settings } = await body(req);
+        const { ids: values, focus, mode = 'overview', screenId, screenResultId, profileKey, ...settings } = await body(req);
         const ids = selected(values);
         requireValue(['overview', 'screen', 'deep'].includes(mode), '归纳方式有误。');
         requireValue(ids.length >= 2 && ids.length <= 80, '每次请选择 2 至 80 篇论文。');
         return respond(await research.synthesize(ids, optionalText(focus, 1000, '归纳重点最多 1,000 字。'),
-          { ...choiceParams(settings), language }, { mode, screenId: mode === 'deep' ? id(screenId) : null,
+          { ...choiceParams(settings), language }, { mode, profileKey, screenId: mode === 'deep' ? id(screenId) : null,
             screenResultId: mode === 'deep' ? id(screenResultId) : null }), 202);
       }
       if (read && parts[0] === 'syntheses' && parts.length === 2) return respond(library.synthesis(id(parts[1])));
