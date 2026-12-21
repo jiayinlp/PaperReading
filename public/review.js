@@ -1,11 +1,15 @@
 import { t } from './i18n.js';
-import { button, el, icon, readable } from './ui.js';
+import { button, el, icon } from './ui.js';
+import { readable } from './rich-text.js';
 
 const tabs = [
   ['browse', t('review.toReview'), 'layers'],
   ['like', t('reaction.like'), 'heart'],
   ['dislike', t('reaction.dislike'), 'close'],
 ];
+
+// Horizontal scrolling inside rich text must not rate the paper.
+const scrollableContent = '.markdown-table, .math-display, .math-inline, .readable pre';
 
 function cardSwipe(card, cue, choose) {
   let drag;
@@ -17,7 +21,7 @@ function cardSwipe(card, cue, choose) {
     cue.hidden = true;
   };
   card.addEventListener('pointerdown', event => {
-    if (!event.isPrimary || event.button !== 0 || event.target.closest('a, button')) return;
+    if (!event.isPrimary || event.button !== 0 || event.target.closest('a, button, ' + scrollableContent)) return;
     if (event.pointerType === 'mouse' && !event.target.closest('.review-card-head')) return;
     drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
   });
@@ -58,13 +62,21 @@ export class PaperReview {
     this.skipped = options.skipped;
     this.saving = new Set();
     this.links = new Map();
-    this.nav = el('nav', { class: 'segmented review-tabs', 'aria-label': t('review.tabs') },
+    const nav = el('nav', { class: 'segmented review-tabs', 'aria-label': t('review.tabs') },
       tabs.map(([mode, label, symbol]) => {
         const count = el('small', {}, '0');
         const link = el('a', { class: 'segment' }, icon(symbol), label, count);
         this.links.set(mode, { link, count });
         return link;
       }));
+    const filters = el('button', { type: 'button', class: 'button quiet review-filter-toggle',
+      'aria-controls': 'library-tools', 'aria-expanded': 'false',
+      onclick: ({ currentTarget }) => {
+        const open = currentTarget.getAttribute('aria-expanded') === 'true';
+        currentTarget.setAttribute('aria-expanded', String(!open));
+      },
+    }, icon('search'), t('review.filters'));
+    this.rail = el('div', { class: 'review-rail' }, nav, filters);
     this.remaining = el('span', { class: 'review-remaining', role: 'status' });
     this.revisit = button('', 'refresh', () => this.revisitSkipped(), { kind: 'quiet review-revisit' });
     this.stack = el('div', { class: 'review-stack' });
@@ -79,12 +91,12 @@ export class PaperReview {
       this.stack, el('div', { class: 'review-controls', role: 'group', 'aria-label': t('review.ratePaper') }, this.controls),
       el('p', { class: 'review-hint' }, t('review.swipeHint')));
     this.results = el('div', { class: 'review-results' });
-    host.append(this.nav, this.deck, this.results);
+    host.append(this.rail, this.deck, this.results);
     document.addEventListener('keydown', event => {
       if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || event.repeat || event.defaultPrevented ||
         event.metaKey || event.altKey || event.ctrlKey || event.shiftKey || event.isComposing ||
         this.deck.hidden || host.closest('[hidden]') || document.querySelector('dialog[open]') ||
-        event.target.closest?.('input, select, textarea, [contenteditable]') || getSelection()?.toString()) return;
+        event.target.closest?.('input, select, textarea, [contenteditable], ' + scrollableContent) || getSelection()?.toString()) return;
       event.preventDefault();
       this.choose(this.active, event.key === 'ArrowLeft' ? 'dislike' : 'like');
     });
@@ -138,16 +150,17 @@ export class PaperReview {
     this.mounted = version;
     const href = '#paper/' + paper.id;
     const tabs = el('div', { class: 'review-content-tabs', role: 'group', 'aria-label': t('review.content'), hidden: true });
-    const body = el('div', { class: 'review-card-body', role: 'region', tabindex: '0', 'aria-label': t('review.body') });
+    const body = el('div', { class: 'review-card-body' });
     const cue = el('span', { class: 'review-swipe-cue', hidden: true, 'aria-hidden': 'true' });
-    const card = el('article', { class: 'review-card', 'aria-labelledby': 'review-card-title' },
+    const scroll = el('div', { class: 'review-card-scroll', role: 'region', tabindex: '0', 'aria-label': t('review.body') },
       el('header', { class: 'review-card-head' },
         el('div', { class: 'review-card-meta' },
           el('span', { class: 'review-card-source' }, icon('file'), this.options.sourceName(paper)),
           el('a', { href, class: 'review-paper-open' }, t('reader.openPaper'), icon('arrow'))),
         el('h2', { id: 'review-card-title', title: paper.title }, paper.title),
         paper.authors.length ? el('p', { class: 'review-byline' }, paper.authors.map(author => author.name).join(t('common.listSeparator'))) : null),
-      tabs, body, cue);
+      tabs, body);
+    const card = el('article', { class: 'review-card', 'aria-labelledby': 'review-card-title' }, scroll, cue);
     cardSwipe(card, cue, reaction => this.choose(paper, reaction));
     this.stack.replaceChildren(card);
     const load = async () => {
@@ -155,7 +168,7 @@ export class PaperReview {
       try {
         const detail = await this.options.loadPaper(paper.id, request.signal);
         if (request.signal.aborted) return;
-        this.showContent(detail, tabs, body);
+        this.showContent(detail, tabs, body, scroll);
       } catch (error) {
         if (!request.signal.aborted) body.replaceChildren(el('p', { class: 'metadata-empty' }, t('review.loadFailed')),
           button(t('common.retry'), 'refresh', load, { kind: 'quiet' }));
@@ -164,7 +177,7 @@ export class PaperReview {
     load();
   }
 
-  showContent(paper, tabs, body) {
+  showContent(paper, tabs, body, scroll) {
     const units = [...new Set([...paper.affiliations, ...paper.authors.flatMap(author => author.affiliations)])];
     const summarySection = (title, text) =>
       el('section', { class: 'review-summary-section' }, el('h3', {}, title), readable(text));
@@ -186,7 +199,7 @@ export class PaperReview {
           pending ? el('a', { href: '#summaries', class: 'button quiet' }, t('board.open')) :
             button(t('summary.summarize'), 'sparkle', () => this.options.summarize(paper.id), { kind: 'accent' })));
       }
-      body.scrollTop = 0;
+      scroll.scrollTop = 0;
     };
     const summary = button(t('summary.title'), 'sparkle', () => content('summary'), { kind: 'review-content-tab' });
     const abstract = button(t('review.originalAbstract'), 'file', () => content('abstract'), { kind: 'review-content-tab' });

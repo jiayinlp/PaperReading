@@ -264,6 +264,7 @@ export default {
   'review.back': "Back to cards",
   'review.toReview': "To review",
   'review.tabs': "Card categories",
+  'review.filters': "Filters",
   'review.skip': "Skip",
   'review.ratePaper': "Rate current paper",
   'review.swipeHint': "Swipe left to dislike · right to like",

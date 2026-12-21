@@ -25,6 +25,10 @@ const assets = new Map([
   ['/locales/pdfjs.json', ['locales/pdfjs.json', 'application/json; charset=utf-8']],
   ['/locales/pdfjs.zh-CN.ftl', ['locales/pdfjs.zh-CN.ftl', 'text/plain; charset=utf-8']],
   ['/ui.js', ['ui.js', 'text/javascript; charset=utf-8']],
+  ['/rich-text.js', ['rich-text.js', 'text/javascript; charset=utf-8']],
+  ['/node_modules/marked/lib/marked.esm.js', ['marked/lib/marked.esm.js', 'text/javascript', 'node_modules']],
+  ['/node_modules/katex/dist/katex.mjs', ['katex/dist/katex.mjs', 'text/javascript', 'node_modules']],
+  ['/katex/katex.min.css', ['katex.min.css', 'text/css', 'node_modules/katex/dist']],
   ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
   ['/review.js', ['review.js', 'text/javascript; charset=utf-8']],
   ['/summary-board.js', ['summary-board.js', 'text/javascript; charset=utf-8']],
@@ -32,6 +36,7 @@ const assets = new Map([
   ['/pdf-reader.js', ['pdf-reader.js', 'text/javascript; charset=utf-8']],
   ['/icon.svg', ['icon.svg', 'image/svg+xml']],
 ]);
+const mathFont = /^\/katex\/(fonts\/KaTeX_[\w-]+\.(woff2?|ttf))$/;
 const pdfVendor = /^\/pdfjs\/((?:build|web|web\/images|cmaps|standard_fonts|wasm|iccs)\/[\w.-]+\.(mjs|js|css|ttf|pfb|bcmap|wasm|svg|png|gif|icc))$/;
 const pdfVendorTypes = {
   mjs: 'text/javascript', js: 'text/javascript', css: 'text/css', wasm: 'application/wasm',
@@ -182,6 +187,8 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
       const parts = route.split('/').slice(2);
 
       if (read && assets.has(route)) return await serveAsset(req, res, ...assets.get(route));
+      const font = read && route.match(mathFont);
+      if (font) return await serveAsset(req, res, font[1], 'font/' + font[2], 'node_modules/katex/dist');
       const vendor = read && route.match(pdfVendor);
       if (vendor) return await serveAsset(req, res, vendor[1], pdfVendorTypes[vendor[2]] || 'application/octet-stream', 'node_modules/pdfjs-dist');
       if (read && route === '/api/library') return respond({ timezone, ...library.list() });

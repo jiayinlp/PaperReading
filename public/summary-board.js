@@ -1,5 +1,6 @@
 import { t } from './i18n.js';
-import { button, el, icon, readable } from './ui.js';
+import { button, el, icon } from './ui.js';
+import { readable } from './rich-text.js';
 
 const states = {
   running: [t('board.running'), 'pending', 'clock'],

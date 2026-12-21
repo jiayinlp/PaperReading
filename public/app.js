@@ -1,7 +1,8 @@
 import { changeLocale, locale, localizeDocument, t } from './i18n.js';
 import { dateLabel, dayKey, insidePeriod, periodBounds } from './calendar.js';
 import { PaperReview } from './review.js';
-import { button, citationPages, el, field, icon, iconButton, readable, safeURL } from './ui.js';
+import { button, citationPages, el, field, icon, iconButton, safeURL } from './ui.js';
+import { readable } from './rich-text.js';
 
 const $ = selector => document.querySelector(selector);
 const byId = id => document.getElementById(id);
@@ -392,7 +393,14 @@ function renderLibrary() {
   byId('folder-actions').replaceChildren(...actions);
   renderPeriods(scoped);
   const showReview = inReview && !state.libraryError;
-  byId('library-view').classList.toggle('review-active', showReview);
+  const library = byId('library-view');
+  const libraryTools = byId('library-tools');
+  const toolsHost = showReview ? paperReview.rail : library;
+  if (libraryTools.parentElement !== toolsHost) {
+    toolsHost.insertBefore(libraryTools, showReview ? null : byId('selection-bar'));
+    byId('search').placeholder = t(showReview ? 'library.search' : 'library.searchPlaceholder');
+  }
+  library.classList.toggle('review-active', showReview);
   byId('review-view').hidden = !showReview;
   byId('selection-bar').hidden = inReview;
   byId('paper-list').hidden = showReview;
@@ -1195,12 +1203,19 @@ function renderMessages(resetScroll = false) {
       }, { kind: 'prompt' })))));
     return;
   }
+  // While a draft streams, keep completed formulas and table scroll positions.
+  const rendered = new Map();
+  if (!resetScroll) {
+    for (const node of list.querySelectorAll('.readable[data-turn]')) rendered.set(node.dataset.turn, node);
+  }
   list.replaceChildren(...state.turns.map(turn => {
     const props = [
       el('div', { class: 'user-message' }, el('div', { class: 'user-message-body' },
-        el('p', { class: 'user-prompt' }, turn.question), sentCitations(turn.citations))),
+        readable(turn.question), sentCitations(turn.citations))),
     ];
     const reply = turn.answer || turn.draft;
+    const body = reply ? rendered.get(turn.id) || readable(reply, showPdf) : null;
+    if (body && turn.status === 'completed') body.dataset.turn = turn.id;
     const busy = pendingStatus(turn.status);
     const settings = [modelName(turn.model), turn.effort ? t('model.effortDisplay', { level: effortName(turn.effort) }) : '',
       turn.tier !== 'default' ? 'Fast' : ''].filter(Boolean).join(' · ');
@@ -1213,8 +1228,7 @@ function renderMessages(resetScroll = false) {
       iconButton(t('chat.forkReply'), 'fork', () => sessionOperation(() => forkChat(turn.id)),
         { kind: 'small answer-action', disabled: sessionIsBusy() || chatAction }));
     }
-    props.push(el('div', { class: 'assistant-message' }, top,
-      reply ? readable(reply, showPdf) : null,
+    props.push(el('div', { class: 'assistant-message' }, top, body,
       busy ? el('p', { class: 'answer-pending' }, el('span', { class: 'spinner' }), turn.status === 'queued' ? t('chat.waiting') : t('chat.generating')) : null,
       turn.error ? el('p', { class: 'inline-error' }, turn.error) : null));
     return el('div', { class: 'exchange' }, props);

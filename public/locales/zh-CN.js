@@ -264,6 +264,7 @@ export default {
   'review.back': "返回卡片浏览",
   'review.toReview': "待浏览",
   'review.tabs': "卡片分类",
+  'review.filters': "筛选",
   'review.skip': "跳过",
   'review.ratePaper': "评价当前论文",
   'review.swipeHint': "左滑不喜欢 · 右滑喜欢",

@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#f6f4fa">
   <title data-i18n="common.pageTitle">PaperReading · Personal paper library</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/katex/katex.min.css">
   <link rel="stylesheet" href="/style.css">
   <link rel="localization" type="application/l10n" href="/locales/pdfjs.json">
   <script type="module" src="/app.js"></script>
@@ -63,7 +64,7 @@
           </div>
           <div id="folder-actions" class="row-actions"></div>
         </div>
-        <div class="library-tools">
+        <div class="library-tools" id="library-tools">
           <div class="period-controls" data-i18n-label="date.filters">
             <div class="segmented" id="periods"></div>
             <button class="button quiet date-button" id="date-filter" type="button"><span data-icon="calendar"></span><span id="date-label" data-i18n="date.pick">Pick date</span></button>

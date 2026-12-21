@@ -193,6 +193,32 @@ async function listen(app) {
   };
 }
 
+test('the reader serves local Markdown, math and font assets without exposing entire packages', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'paperreading-assets-'));
+  const app = makeApp({ directory, codex: new CodexFixture(), importer: importOptions });
+  try {
+    await listen(app);
+    const origin = 'http://127.0.0.1:' + app.server.address().port;
+    for (const [path, type] of [
+      ['/rich-text.js', 'text/javascript'],
+      ['/node_modules/marked/lib/marked.esm.js', 'text/javascript'],
+      ['/node_modules/katex/dist/katex.mjs', 'text/javascript'],
+      ['/katex/katex.min.css', 'text/css'],
+      ['/katex/fonts/KaTeX_Main-Regular.woff2', 'font/woff2'],
+    ]) {
+      const response = await fetch(origin + path, { method: 'HEAD' });
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get('content-type').split(';')[0], type);
+    }
+    for (const path of ['/node_modules/marked/package.json', '/katex/fonts/README.md']) {
+      assert.equal((await fetch(origin + path, { method: 'HEAD' })).status, 404, path);
+    }
+  } finally {
+    await app.close();
+    await rm(directory, { force: true, recursive: true });
+  }
+});
+
 test('summaries run in parallel, share capacity with chat, and resume serially after overload', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'paperreading-parallel-'));
   const codex = new CodexFixture();

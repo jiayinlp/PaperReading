@@ -13,6 +13,11 @@
     "test": "node --test test/*.test.js"
   },
   "dependencies": {
+    "katex": "0.19.1",
+    "marked": "18.4.2",
     "pdfjs-dist": "6.5.438"
+  },
+  "devDependencies": {
+    "linkedom": "0.18.15"
   }
 }
