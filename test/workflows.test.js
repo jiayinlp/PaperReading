@@ -279,6 +279,8 @@ test('summaries run in parallel, share capacity with chat, and resume serially a
     assert.deepEqual(ids.map(id => app.library.paper(id).summaryStatus), ['completed', 'failed', 'completed', 'completed']);
     assert.equal(peak, 2);
   } finally {
+    // Closing the HTTP connections must clear the real keep-alive timers created before the mock.
+    t.mock.timers.reset();
     draining = true;
     for (const gate of active.values()) gate.resolve();
     await app.close();
