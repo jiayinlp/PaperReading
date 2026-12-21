@@ -21,6 +21,9 @@ function modelLabel(task, { modelName, effortName }) {
     .filter(Boolean).join(' · ');
 }
 
+const modeLabel = mode => t(mode === 'screen' ? 'synthesis.screenTitle' :
+  mode === 'deep' ? 'synthesis.deepTitle' : 'synthesis.overviewTitle');
+
 export class SummaryBoard {
   constructor(host, options) {
     this.host = host;
@@ -111,7 +114,7 @@ export class SummaryBoard {
 
   row(task, expanded) {
     const { synthesisId, paperId, title, paperCount, comment, createdAt, error } = task;
-    const type = synthesisId ? [t('board.synthesisTask'), t('common.paperCount', { count: paperCount })].join(' · ') : t('board.paperTask');
+    const type = synthesisId ? [modeLabel(task.mode), t('common.paperCount', { count: paperCount })].join(' · ') : t('board.paperTask');
     const href = synthesisId ? '#synthesis/' + synthesisId : '#paper/' + paperId;
     const action = task.canRetry ? button(t('common.retry'), 'refresh', async () => {
       action.disabled = true;
@@ -131,27 +134,107 @@ export class SummaryBoard {
   }
 }
 
+function shortlist(group, options) {
+  const { papers, result } = group;
+  const choices = result.reviews.map(review => ({ ...review, paper: papers[review.number - 1] }));
+  const defaults = choices.filter(row => row.verdict === 'include' && row.paper.hasText).map(row => row.paper.id);
+  const saved = options.loadSelection(result.id);
+  const selection = new Set(Array.isArray(saved) ? saved : defaults);
+  const count = el('strong', { role: 'status' });
+  const submit = button(t('synthesis.configureDeep'), 'arrow', () => options.deep(selected(), group), { kind: 'primary' });
+  const selected = () => choices.filter(row => row.input.checked).map(row => row.paper.id);
+  const update = () => {
+    const ids = selected();
+    count.textContent = t('synthesis.chosen', { count: ids.length, total: papers.length });
+    submit.disabled = ids.length < 2;
+    options.saveSelection(result.id, ids);
+  };
+  const select = ids => {
+    for (const { paper, input } of choices) input.checked = ids.includes(paper.id);
+    update();
+  };
+  const rows = choices.map(row => {
+    const { paper, reason, verdict } = row;
+    row.input = el('input', { type: 'checkbox', disabled: !paper.hasText, 'aria-label': paper.title,
+      checked: paper.hasText && selection.has(paper.id), onchange: update });
+    return el('li', { class: 'screen-row' }, row.input,
+      el('div', {}, el('div', { class: 'screen-head' },
+        el('span', { class: 'badge ' + ({ include: 'ready', uncertain: 'pending' }[verdict] || 'muted') }, t('synthesis.' + verdict)),
+        !paper.hasText ? el('span', { class: 'task-error' }, t('synthesis.noText')) : null,
+        el('a', { href: '#paper/' + paper.id }, paper.title)),
+      reason ? el('p', {}, reason) : null,
+      paper.abstract ? el('details', {}, el('summary', {}, t(paper.truncated ? 'synthesis.partialAbstract' : 'reader.abstract')),
+        el('p', {}, paper.abstract)) : null));
+  });
+  update();
+  return el('section', { class: 'screen-panel' },
+    el('div', { class: 'screen-toolbar' }, count,
+      button(t('synthesis.recommended'), null, () => select(defaults), { kind: 'quiet' }),
+      button(t('common.clearSelection'), null, () => select([]), { kind: 'quiet' }), submit),
+    el('p', { class: 'screen-note' }, t('synthesis.reviewHint'), ' · ', modelLabel(result, options)),
+    el('ol', { class: 'screen-list' }, rows));
+}
+
+function showEvidence(paper, reading, number, options) {
+  const dialog = el('dialog', { class: 'dialog dialog-wide evidence-dialog', 'aria-label': t('synthesis.evidence') });
+  dialog.addEventListener('close', () => dialog.remove());
+  const href = '#paper/' + paper.id;
+  dialog.append(el('header', { class: 'dialog-head' },
+    el('div', {}, el('h2', {}, '[' + number + '] ', paper.title), el('p', {},
+      t(reading.partial ? 'synthesis.excerpts' : 'synthesis.fullText'), ' · ', options.modelName(reading.model))),
+    button(t('common.closeDialog'), null, () => dialog.close(), { kind: 'quiet' })),
+  el('div', { class: 'dialog-body' },
+    el('p', { class: 'field-hint' }, t('synthesis.verify')),
+    reading.findings.map(item => el('section', { class: 'evidence-item' },
+      readable(item.point), el('blockquote', {}, item.quote),
+      el('a', { href: href + '/page/' + item.page, onclick: () => dialog.close() },
+        t('pdf.pagesLabel', { page: item.page }), icon('arrow')))),
+    reading.limitations ? el('p', {}, el('strong', {}, t('synthesis.limits')), ' ', reading.limitations) : null,
+    reading.omitted ? el('p', { class: 'field-hint' }, t('synthesis.omitted', { count: reading.omitted })) : null,
+    el('a', { class: 'button quiet', href, onclick: () => dialog.close() }, t('reader.openPaper'))));
+  document.body.append(dialog);
+  dialog.showModal();
+}
+
 export function renderSynthesis(host, group, options) {
   const { focus, papers, result, status, error } = group;
   const title = focus || t('synthesis.titleCount', { count: papers.length });
   const heading = el('header', { class: 'library-heading synthesis-heading' }, el('div', {},
-    el('h1', {}, title), el('p', {}, t('synthesis.relatedWorkCount', { count: papers.length }))),
+    el('h1', {}, title), el('p', {}, modeLabel(group.mode), ' · ', t('common.paperCount', { count: papers.length }),
+      group.screenId ? el('a', { class: 'screen-back', href: '#synthesis/' + group.screenId }, t('synthesis.backScreen')) : null)),
     badge(status));
   const reference = number => {
     const source = papers[number - 1];
+    const reading = result?.readings?.[number - 1];
+    if (source && reading) return el('button', { type: 'button', class: 'synthesis-reference', title: source.title,
+      'aria-label': t('synthesis.evidence') + ' ' + number, onclick: () => showEvidence(source, reading, number, options) }, '[' + number + ']');
     return source && el('a', { class: 'synthesis-reference', href: '#paper/' + source.id, title: source.title,
       'aria-label': t('synthesis.openReference', { number, title: source.title }) }, '[' + number + ']');
   };
   const sourceList = el('aside', { class: 'synthesis-sources', 'aria-label': t('synthesis.referenceList') },
-    el('h2', {}, t('synthesis.references')), el('ol', {}, papers.map(paper => el('li', {},
-      el('a', { href: '#paper/' + paper.id }, paper.title)))));
+    el('h2', {}, t('synthesis.references')), el('ol', {}, papers.map((paper, index) => el('li', {},
+      el('a', { href: '#paper/' + paper.id }, paper.title),
+      result?.readings?.[index] ? button(t('synthesis.evidence'), 'quote',
+        () => showEvidence(paper, result.readings[index], index + 1, options), { kind: 'quiet' }) : null))));
   const content = el('div', { class: 'synthesis-content' });
+  const progress = group.progress;
+  const current = papers.find(paper => paper.id === progress?.current);
   if (error) content.append(el('div', { class: 'synthesis-notice error' }, el('p', {}, error),
+    current ? el('a', { href: '#paper/' + current.id }, current.title) : null,
     el('a', { href: '#summaries', class: 'button quiet' }, t('board.open'))));
+  const pending = progress && progress.count < papers.length ? t('synthesis.readingProgress', { count: progress.count, total: papers.length }) :
+    status === 'queued' ? t('synthesis.queued') : t(group.mode === 'screen' ? 'synthesis.screening' : 'synthesis.generating');
   if (status === 'queued' || status === 'running') content.append(el('div', { class: 'synthesis-notice', role: 'status' },
-    el('span', { class: 'spinner' }), el('p', {}, status === 'queued' ? t('synthesis.queued') : t('synthesis.generating')),
+    el('span', { class: 'spinner' }), el('p', {}, pending),
     result ? el('span', { class: 'synthesis-notice-note' }, t('synthesis.previousResult')) : null));
+  if (group.mode === 'screen') {
+    if (result) content.append(shortlist(group, options));
+    host.replaceChildren(heading, content);
+    return;
+  }
   if (result) {
+    if (result.invalidCitations) content.append(el('div', { class: 'synthesis-notice error' }, t('synthesis.invalidCitations')));
+    if (result.readings) content.append(el('div', { class: 'synthesis-notice' }, icon('quote'), t('synthesis.evidenceHint')));
     const textSection = (label, value) => el('section', { class: 'synthesis-section' }, el('h2', {}, label), readable(value, null, reference));
     content.append(el('article', { class: 'synthesis-result' },
       el('div', { class: 'synthesis-result-meta' }, icon('sparkle'), modelLabel(result, options), el('time', {
@@ -164,7 +247,7 @@ export function renderSynthesis(host, group, options) {
       textSection(t('synthesis.gaps'), result.gaps),
       el('section', { class: 'synthesis-section synthesis-draft' },
         el('div', { class: 'card-section-head' }, el('h2', {}, t('synthesis.draft')),
-          button(t('synthesis.copyDraft'), 'copy', () => options.copy(result.relatedWork), { kind: 'quiet' })),
+          button(t('synthesis.copyDraft'), 'copy', () => options.copy(result.relatedWork), { kind: 'quiet', disabled: result.invalidCitations })),
         readable(result.relatedWork, null, reference))));
   }
   host.replaceChildren(heading, el('div', { class: 'synthesis-layout' }, content, sourceList));

@@ -271,6 +271,9 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
         requireValue(typeof fast === 'boolean', '请选择标准或 Fast。');
         return respond(await research.setSummarySpeed(selected(ids), fast));
       }
+      if (post && route === '/api/summaries/status') {
+        return respond(library.summaryStatuses(selected((await body(req)).ids)));
+      }
       if (read && route === '/api/summary-board') {
         const status = url.searchParams.get('status') || 'all';
         const kind = url.searchParams.get('kind') || 'all';
@@ -290,11 +293,13 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
           settings: choiceParams(settings), comment: optionalText(comment, 4000, '重跑评语最多 4,000 字。') }), 202);
       }
       if (post && route === '/api/syntheses') {
-        const { ids: values, focus, ...settings } = await body(req);
+        const { ids: values, focus, mode = 'overview', screenId, screenResultId, ...settings } = await body(req);
         const ids = selected(values);
+        requireValue(['overview', 'screen', 'deep'].includes(mode), '归纳方式有误。');
         requireValue(ids.length >= 2 && ids.length <= 80, '每次请选择 2 至 80 篇论文。');
         return respond(await research.synthesize(ids, optionalText(focus, 1000, '归纳重点最多 1,000 字。'),
-          { ...choiceParams(settings), language }), 202);
+          { ...choiceParams(settings), language }, { mode, screenId: mode === 'deep' ? id(screenId) : null,
+            screenResultId: mode === 'deep' ? id(screenResultId) : null }), 202);
       }
       if (read && parts[0] === 'syntheses' && parts.length === 2) return respond(library.synthesis(id(parts[1])));
       if (parts[0] === 'sessions' && parts[1]) {

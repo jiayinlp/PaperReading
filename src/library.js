@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { translate } from '../public/localization.js';
 import { checkCitationPages } from './citations.js';
+import { abstractSnapshot } from './reading.js';
+import { parseSynthesis } from './synthesis.js';
 import { AppError, json, label, paperTitleKey, requireValue } from './util.js';
 
 const now = () => new Date().toISOString();
@@ -17,7 +19,7 @@ const latestSynthesisJob = `LEFT JOIN summary_jobs j ON j.id = (
 const taskRows = `
   SELECT j.*, COALESCE(p.title, NULLIF(g.focus, '')) AS title,
     CASE WHEN j.paper_id IS NULL THEN g.result_id ELSE p.summary_id END AS current_result_id,
-    json_array_length(g.paper_ids) AS paper_count,
+    json_array_length(g.paper_ids) AS paper_count, g.mode AS synthesis_mode,
     EXISTS (SELECT 1 FROM summary_jobs a WHERE a.status IN ('queued', 'running')
       AND (a.paper_id = j.paper_id OR a.synthesis_id = j.synthesis_id)) AS busy
   FROM summary_jobs j LEFT JOIN papers p ON p.id = j.paper_id LEFT JOIN synthesis_groups g ON g.id = j.synthesis_id
@@ -80,6 +82,7 @@ function mapJob(row) {
     id: row.id,
     paperId: row.paper_id,
     synthesisId: row.synthesis_id,
+    readingPaperId: row.reading_paper_id,
     model: row.model,
     tier: row.tier,
     effort: row.effort,
@@ -97,7 +100,7 @@ function mapJob(row) {
 
 function mapTask(row, language) {
   const { threadId, turnId, baseResultId, ...job } = mapJob(row);
-  return { ...job, title: row.title ?? translate(language, 'synthesis.titleCount', { count: row.paper_count }),
+  return { ...job, mode: row.synthesis_mode, title: row.title ?? translate(language, 'synthesis.titleCount', { count: row.paper_count }),
     paperCount: row.paper_count ?? 1, resultId: row.current_result_id,
     canRetry: row.status === 'failed' && !row.busy && baseResultId === row.current_result_id,
     canRerun: row.status === 'completed' && !row.busy && !!row.current_result_id };
@@ -264,6 +267,30 @@ export class Library {
         }
         this.db.exec('PRAGMA user_version = 8;');
       }
+      if (version < 9) {
+        if (!this.all('PRAGMA table_info(synthesis_groups)').some(column => column.name === 'mode')) {
+          this.db.exec(`
+            ALTER TABLE synthesis_groups ADD COLUMN mode TEXT NOT NULL DEFAULT 'overview';
+            ALTER TABLE synthesis_groups ADD COLUMN screen_id TEXT REFERENCES synthesis_groups(id);
+            ALTER TABLE synthesis_groups ADD COLUMN abstracts TEXT;
+          `);
+        }
+        if (!this.all('PRAGMA table_info(summary_jobs)').some(column => column.name === 'reading_paper_id')) {
+          this.db.exec('ALTER TABLE summary_jobs ADD COLUMN reading_paper_id TEXT REFERENCES papers(id)');
+        }
+        if (!this.all('PRAGMA table_info(papers)').some(column => column.name === 'has_text')) {
+          this.db.exec(`ALTER TABLE papers ADD COLUMN has_text INTEGER NOT NULL DEFAULT 0;
+            UPDATE papers SET has_text = EXISTS (SELECT 1 FROM json_each(pages) WHERE length(trim(value, char(9,10,12,13,32))) > 0);`);
+        }
+        this.db.exec(`
+          CREATE TABLE IF NOT EXISTS synthesis_readings (
+            paper_id TEXT NOT NULL REFERENCES papers(id), focus TEXT NOT NULL, language TEXT NOT NULL,
+            body TEXT NOT NULL, model TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (paper_id, focus, language)
+          );
+          PRAGMA user_version = 9;
+        `);
+      }
     });
   }
 
@@ -306,9 +333,7 @@ export class Library {
   paper(id) {
     const row = this.get(`
       SELECT p.id, p.title, p.authors, p.affiliations, p.abstract, p.source_url, p.pdf_url, p.doi,
-        p.added_at, p.page_count, p.reaction, EXISTS (
-          SELECT 1 FROM json_each(p.pages) WHERE length(trim(value)) > 0
-        ) AS has_text, p.summary_id,
+        p.added_at, p.page_count, p.reaction, p.has_text, p.summary_id,
         j.status AS job_status, j.tier AS job_tier, j.error AS job_error,
         s.scientific_question, s.approach, s.model, s.tier, s.effort, s.created_at AS summarized_at,
         (SELECT json_group_array(folder_id) FROM paper_folders WHERE paper_id = p.id) AS folders
@@ -389,21 +414,25 @@ export class Library {
     return this.get('SELECT id FROM papers WHERE title_key = ? ORDER BY added_at, id LIMIT 1', key)?.id ?? null;
   }
 
-  matchPaper({ aliases, digest, title }) {
-    return this.get('SELECT id FROM papers WHERE digest = ?', digest)?.id || this.aliased(aliases) || this.titled(title);
+  matchPaper({ digest, aliases = [] }) {
+    // A publisher can reuse a landing page, DOI or PDF URL across versions.
+    // Once we have the bytes, only identical bytes prove file identity.
+    return digest ? this.get('SELECT id FROM papers WHERE digest = ?', digest)?.id : this.aliased(aliases);
   }
 
   registerPaper(download, digest, metadata, extracted, temporaryPdf, onNew) {
     return this.transaction(() => {
-      const oldId = this.matchPaper({ aliases: download.aliases, digest, title: metadata?.title });
+      const oldId = this.matchPaper({ digest });
+      const similarId = oldId ? null : this.titled(metadata.title);
       const id = oldId || randomUUID();
       if (!oldId) {
         this.run(`
           INSERT INTO papers (id, digest, title, authors, affiliations, abstract, source_url,
-            pdf_url, doi, page_count, pages, added_at, title_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            pdf_url, doi, page_count, pages, added_at, title_key, has_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `, id, digest, metadata.title, JSON.stringify(metadata.authors), JSON.stringify(metadata.affiliations),
         metadata.abstract, download.canonical, download.pdfUrl, download.doi,
-        extracted?.pageCount || 0, JSON.stringify(extracted?.pages || []), now(), paperTitleKey(metadata.title));
+        extracted?.pageCount || 0, JSON.stringify(extracted?.pages || []), now(), paperTitleKey(metadata.title),
+        extracted?.pages?.some(page => page.trim()) ? 1 : 0);
       }
       for (const alias of new Set(download.aliases)) {
         this.run('INSERT OR IGNORE INTO paper_aliases VALUES (?, ?)', alias, id);
@@ -412,7 +441,7 @@ export class Library {
         onNew?.(id, metadata, extracted);
         renameSync(temporaryPdf, join(this.pdfDirectory, digest + '.pdf'));
       }
-      return { id, existing: !!oldId };
+      return { id, existing: !!oldId, similarId };
     });
   }
 
@@ -488,6 +517,13 @@ export class Library {
     });
   }
 
+  summaryStatuses(ids) {
+    return this.all(`
+      SELECT p.id, p.summary_id AS summaryId, j.status AS summaryStatus, j.tier AS summaryTier
+      FROM json_each(?) ids JOIN papers p ON p.id = ids.value ${latestPaperJob}
+    `, JSON.stringify(ids));
+  }
+
   insertSummaryJob({ paperId = null, synthesisId = null }, choice, baseResultId = null, comment = '') {
     const jobId = randomUUID();
     this.run(`
@@ -548,7 +584,16 @@ export class Library {
     return { id: group.id, jobId: group.job_id, state: active(group.status) ? 'pending' : group.result_id ? 'cached' : 'ready' };
   }
 
-  queueSynthesis(paperIds, focus, cacheKey, choice) {
+  screeningMaterials(ids) {
+    const read = this.db.prepare('SELECT title, abstract FROM papers WHERE id = ?');
+    return abstractSnapshot(ids.map(id => {
+      const paper = read.get(id);
+      requireValue(paper, '找不到选中的论文。', 404);
+      return paper;
+    }));
+  }
+
+  queueSynthesis(paperIds, focus, cacheKey, choice, { mode = 'overview', screenId, abstracts } = {}) {
     return this.transaction(() => {
       const plan = this.synthesisPlan(cacheKey);
       if (plan.state !== 'ready') return plan;
@@ -556,8 +601,9 @@ export class Library {
       const exists = this.db.prepare('SELECT 1 FROM papers WHERE id = ?');
       requireValue(paperIds.every(id => exists.get(id)), '找不到选中的论文。', 404);
       const id = plan.id || randomUUID();
-      if (!plan.id) this.run('INSERT INTO synthesis_groups (id, cache_key, paper_ids, focus) VALUES (?, ?, ?, ?)',
-        id, cacheKey, JSON.stringify(paperIds), focus);
+      if (!plan.id) this.run(`INSERT INTO synthesis_groups (id, cache_key, paper_ids, focus, mode, screen_id, abstracts)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`, id, cacheKey, JSON.stringify(paperIds), focus, mode, screenId ?? null,
+        abstracts ? JSON.stringify(abstracts) : null);
       const jobId = this.insertSummaryJob({ synthesisId: id }, choice);
       return { id, state: 'queued', jobId };
     });
@@ -565,17 +611,53 @@ export class Library {
 
   synthesis(id) {
     const group = this.get(`
-      SELECT g.*, j.status, j.error, r.body, r.created_at AS saved_at, done.model, done.tier, done.effort
+      SELECT g.*, j.status, j.error, j.language, j.reading_paper_id, r.body, r.created_at AS saved_at, done.model, done.tier, done.effort
       FROM synthesis_groups g ${latestSynthesisJob}
       LEFT JOIN synthesis_results r ON r.id = g.result_id LEFT JOIN summary_jobs done ON done.id = g.result_id
       WHERE g.id = ?
     `, id);
     requireValue(group, '找不到这份论文归纳。', 404);
-    const title = this.db.prepare('SELECT title FROM papers WHERE id = ?');
-    const papers = json(group.paper_ids, []).map(paperId => ({ id: paperId, title: title.get(paperId)?.title }));
+    const abstracts = json(group.abstracts, null);
+    const papers = this.all(`SELECT p.id, p.title, p.has_text, r.paper_id AS cached
+      FROM json_each(?) ids JOIN papers p ON p.id = ids.value
+      LEFT JOIN synthesis_readings r ON r.paper_id = p.id AND r.focus = ? AND r.language = ?
+      ORDER BY ids.key`, group.paper_ids, group.focus, group.language)
+      .map((paper, i) => ({ id: paper.id, title: paper.title, hasText: !!paper.has_text,
+        ...(group.mode === 'deep' && { hasReading: !!paper.cached }), ...abstracts?.[i] }));
     const result = group.result_id ? { id: group.result_id, ...json(group.body, {}),
       createdAt: group.saved_at, model: group.model, tier: group.tier, effort: group.effort } : null;
-    return { id, focus: group.focus, papers, result, status: group.status, error: group.error };
+    if (result && group.mode !== 'screen') {
+      // Protect pre-validation caches without rewriting the user's saved text.
+      try { Object.assign(result, parseSynthesis(group.body, papers.length)); }
+      catch { result.invalidCitations = true; }
+    }
+    let progress;
+    if (group.mode === 'deep' && group.status !== 'completed') {
+      progress = { count: papers.filter(paper => paper.hasReading).length, current: group.reading_paper_id };
+    }
+    return { id, mode: group.mode, screenId: group.screen_id, focus: group.focus, papers, result, progress,
+      status: group.status, error: group.error };
+  }
+
+  reading(paperId, focus, language) {
+    const row = this.get('SELECT * FROM synthesis_readings WHERE paper_id = ? AND focus = ? AND language = ?',
+      paperId, focus, language);
+    return row ? { ...json(row.body, {}), model: row.model, createdAt: row.created_at } : null;
+  }
+
+  trackReading(jobId, paperId) {
+    this.run('UPDATE summary_jobs SET reading_paper_id = ? WHERE id = ?', paperId, jobId);
+  }
+
+  finishReading(job, focus, note) {
+    // Commit the evidence and release the worker together. Chats can run
+    // between papers, and retries can resume from the last saved paper.
+    this.transaction(() => {
+      this.run(`INSERT OR IGNORE INTO synthesis_readings VALUES (?, ?, ?, ?, ?, ?)`,
+        job.readingPaperId, focus, job.language, JSON.stringify(note), job.model, now());
+      this.run(`UPDATE summary_jobs SET status = 'queued', thread_id = NULL, turn_id = NULL, reading_paper_id = NULL
+        WHERE id = ? AND status = 'running'`, job.id);
+    });
   }
 
   synthesisEvidence(id) {

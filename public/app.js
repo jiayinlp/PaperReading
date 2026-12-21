@@ -24,6 +24,7 @@ function save(name, value, target = localStorage) {
   try { target.setItem('paperreading.' + name, JSON.stringify(value)); } catch {}
 }
 const prefs = { chat: stored('chat') || {}, summary: stored('summary') || {} };
+for (const kind of ['screen', 'deep']) prefs[kind] = stored(kind) || structuredClone(prefs.summary);
 const pendingSends = stored('pending-sends', sessionStorage) || {};
 state.sessionMemory = new Map(stored('sessions', sessionStorage) || []);
 const citationDrafts = new Map(stored('citation-drafts', sessionStorage) || []);
@@ -345,7 +346,7 @@ function renderList(papers) {
     const action = (mode, label, symbol) => button(label, symbol, () => { menu.open = false; placeDialog(mode, [paper.id]); });
     menu.append(el('div', { class: 'row-popover' }, action('copy', t('folder.copyToFolder'), 'copy'),
       action('move', t('folder.moveToFolder'), 'move'), link ? normalLink(t('library.openSource'), 'external', link) : null));
-    return el('tr', { class: checked ? 'selected' : '' },
+    return el('tr', { class: checked ? 'selected' : '', 'data-paper': paper.id },
       el('td', { class: 'check-cell' }, el('input', { type: 'checkbox', checked, 'aria-label': t('library.selectPaper', { title: paper.title }),
         onchange: event => {
           if (event.target.checked) state.selection.add(paper.id);
@@ -431,6 +432,35 @@ async function loadLibrary() {
   return libraryRequest;
 }
 
+let pollingSummaries = false;
+async function pollSummaries() {
+  if (libraryRequest || pollingSummaries) return;
+  const library = state.papers;
+  const active = new Map(library.filter(paper => pendingStatus(paper.summaryStatus)).map(paper => [paper.id, paper]));
+  if (pendingStatus(state.paper?.summaryStatus) && !active.has(state.paperId)) active.set(state.paperId, null);
+  if (!active.size) return;
+  pollingSummaries = true;
+  try {
+    const updates = await post('/summaries/status', { ids: [...active.keys()] });
+    if (library !== state.papers || libraryRequest) return;
+    let changed = false;
+    for (const row of updates) {
+      const paper = active.get(row.id);
+      const differs = item => item && (row.summaryStatus !== item.summaryStatus ||
+        row.summaryId !== item.summaryId || row.summaryTier !== item.summaryTier);
+      if (row.id === state.paperId && differs(state.paper)) loadPaper(row.id).catch(() => {});
+      if (!differs(paper)) continue;
+      Object.assign(paper, row);
+      changed = true;
+      if (!state.reviewTab) $('#paper-list tr[data-paper="' + row.id + '"] .status-cell')?.replaceChildren(statusBadge(paper));
+    }
+    if (changed && !byId('library-view').hidden) {
+      if (state.reviewTab) paperReview.render(filteredPapers().result, state.reviewTab, state.loading);
+      else if (state.selection.size) renderSelection(filteredPapers().result);
+    }
+  } finally { pollingSummaries = false; }
+}
+
 async function savePaperReaction(id, reaction) {
   const saved = await patch('/papers/' + id + '/reaction', { reaction });
   await libraryRequest?.catch(() => {});
@@ -448,9 +478,9 @@ function welcome() {
     submit.disabled = true;
     submit.replaceChildren(el('span', { class: 'spinner' }), t('import.adding'));
     try {
-      const { paper, existing } = await post('/papers/import', { link: input.value });
+      const result = await post('/papers/import', { link: input.value });
       await loadLibrary();
-      importToast(paper, existing);
+      importToast(result);
     } catch (error) {
       fail(error);
       submit.disabled = false;
@@ -470,10 +500,10 @@ function welcome() {
       el('span', { class: 'art-tag' }, icon('plus'))));
 }
 
-function importToast(paper, existing) {
+function importToast({ paper, existing, similarId }) {
   const title = paper.title.length > 72 ? paper.title.slice(0, 69) + '…' : paper.title;
-  toast(t(existing ? 'import.existingPaper' : 'import.addedPaper', { title }), {
-    label: t('reader.openPaper'), action: () => navigate('#paper/' + paper.id),
+  toast(t(similarId ? 'import.similar' : existing ? 'import.existingPaper' : 'import.addedPaper', { title }), {
+    label: t(similarId ? 'import.checkOther' : 'reader.openPaper'), action: () => navigate('#paper/' + (similarId || paper.id)),
   });
 }
 
@@ -504,10 +534,12 @@ function importDialog() {
           el('ul', {}, failures.map(item => el('li', {}, el('strong', {}, item.link), el('span', {}, item.error)))));
         return false;
       }
-      if (successes.length === 1) importToast(successes[0].paper, successes[0].existing);
+      if (successes.length === 1) importToast(successes[0]);
       else {
         const existing = successes.filter(result => result.existing).length;
+        const similar = successes.filter(result => result.similarId).length;
         toast([t('import.newPapers', { count: successes.length - existing }),
+          similar ? t('import.similarCount', { count: similar }) : '',
           existing ? t('import.existingPapers', { count: existing }) : ''].filter(Boolean).join(' · '));
       }
       return true;
@@ -589,6 +621,7 @@ function catalogProblem() {
 }
 
 function renderPicker(target, kind) {
+  target.dataset.kind = kind;
   const choice = chosenModel(kind);
   const isChat = kind === 'chat';
   const select = el('select', { class: 'model-select control', 'aria-label': isChat ? t('model.chat') : t('model.summary') },
@@ -656,7 +689,7 @@ async function syncModels(force = false) {
     sync.classList.remove('spinning');
     renderPicker(byId('chat-model'), 'chat');
     const summaryPicker = byId('summary-model');
-    if (summaryPicker) renderPicker(summaryPicker, 'summary');
+    if (summaryPicker) renderPicker(summaryPicker, summaryPicker.dataset.kind || 'summary');
     discoveryView?.setCatalog(state.catalog);
     updateComposer();
     modelRequest = null;
@@ -710,23 +743,34 @@ function summaryDialog(ids, previous = null) {
   if (needsModel) renderPicker(picker, 'summary');
 }
 
-function synthesisDialog(ids) {
+function synthesisDialog(ids, screen = null) {
   if (ids.length > 80) { toast(t('synthesis.selectCount'), { error: true }); return; }
   const focus = el('textarea', { class: 'control', rows: 2, maxlength: 1000, placeholder: t('synthesis.focusExample') });
   const picker = el('div', { id: 'summary-model' });
-  openForm({
-    title: t('synthesis.selected'),
-    description: t('synthesis.selectionHint', { count: ids.length }),
-    content: [field(t('synthesis.focus'), focus), el('div', { class: 'field' }, el('span', {}, t('model.synthesis')), picker)],
-    submitLabel: t('synthesis.generateOrOpen'),
+  let mode = screen ? 'deep' : 'screen';
+  const kind = () => mode === 'overview' ? 'summary' : mode;
+  const submitText = () => t(mode === 'screen' ? 'synthesis.screenAction' : screen ? 'synthesis.deepAction' : 'synthesis.generateOrOpen');
+  const method = screen ? null : el('div', { class: 'synthesis-methods' }, ['screen', 'overview'].map(value =>
+    el('label', {}, el('input', { type: 'radio', name: 'method', checked: value === mode, value, onchange: () => {
+      mode = value;
+      submitButton.textContent = submitText();
+      renderPicker(picker, kind());
+    } }), el('span', {}, el('strong', {}, t('synthesis.' + value + 'Title')), el('small', {}, t('synthesis.' + value + 'Hint'))))));
+  const { submitButton } = openForm({
+    title: t(screen ? 'synthesis.deepTitle' : 'synthesis.selected'),
+    description: t(screen ? 'synthesis.deepCost' : 'synthesis.selectionHint', { count: ids.length }),
+    content: [method, screen ? el('p', { class: 'field-hint' }, screen.focus || t('synthesis.commonTopic')) : field(t('synthesis.focus'), focus),
+      el('div', { class: 'field' }, el('span', {}, t('model.synthesis')), picker)],
+    submitLabel: submitText(),
     submit: async () => {
-      const group = await post('/syntheses', { ids, focus: focus.value, ...generationSettings('summary') });
+      const group = await post('/syntheses', { ids, mode, focus: focus.value,
+        screenId: screen?.id, screenResultId: screen?.result.id, ...generationSettings(kind()) });
       if (group.state === 'cached') toast(t('synthesis.openedCache'));
       else if (group.state === 'queued') toast(t('synthesis.submitted'));
       navigate('#synthesis/' + group.id);
     },
   });
-  renderPicker(picker, 'summary');
+  renderPicker(picker, kind());
 }
 
 let summaryBoard;
@@ -754,6 +798,8 @@ async function refreshGenerationView() {
   if (!state.boardOpen && !state.synthesisId) return;
   const ui = await import('./summary-board.js');
   const options = { date: localDate, modelName, effortName, api, retry: retrySummaryTask, rerun: rerunSummaryTask,
+    deep: synthesisDialog, loadSelection: id => stored('screen-' + id, sessionStorage),
+    saveSelection: (id, ids) => save('screen-' + id, ids, sessionStorage),
     copy: text => navigator.clipboard.writeText(text).then(() => toast(t('synthesis.copiedDraft'))).catch(fail) };
   if (state.boardOpen) {
     summaryBoard ||= new ui.SummaryBoard(byId('summary-board-view'), options);
@@ -1404,9 +1450,11 @@ function route() {
   const view = restoredView;
   restoredView = null;
   const hash = location.hash.slice(1);
-  const readId = hash.match(/^paper\/([a-f0-9-]{36})$/i)?.[1];
+  const readRoute = hash.match(/^paper\/([a-f0-9-]{36})(?:\/page\/(\d+))?$/i);
+  const readId = readRoute?.[1];
+  const page = Number(readRoute?.[2]) || null;
   if (readId) {
-    if (state.paperId === readId) return;
+    if (state.paperId === readId) { if (page) showPdf(page); return; }
     if (state.paperId) state.drafts.set(chatKey(), byId('question').value);
     if (view) state.paperBackHref = view.paperBackHref;
     else if (!state.paperId) state.paperBackHref = state.discoveryOpen ? '#discovery' : state.boardOpen ? '#summaries' :
@@ -1419,8 +1467,8 @@ function route() {
     state.sessionId = null;
     state.sessions = [];
     state.turns = [];
-    state.readerTab = view?.readerTab || 'card';
-    state.pdfPage = view?.pdfPage ?? null;
+    state.readerTab = view?.readerTab || (page ? 'pdf' : 'card');
+    state.pdfPage = view?.pdfPage ?? page;
     if (view) state.chatOpen = view.chatOpen;
     else if (innerWidth < 1050) state.chatOpen = false;
     byId('question').value = state.drafts.get(chatKey()) || '';
@@ -1559,10 +1607,7 @@ syncModels();
 let lastDay = today();
 setInterval(() => {
   if (document.hidden) return;
-  if (state.papers.some(paper => pendingStatus(paper.summaryStatus)) || pendingStatus(state.paper?.summaryStatus)) {
-    loadLibrary().catch(() => {});
-    if (state.paperId) loadPaper(state.paperId).catch(() => {});
-  }
+  pollSummaries().catch(() => {});
   if (state.sessionId && (sessionIsBusy() || state.sending)) loadConversation(state.sessionId).catch(() => {});
   if (state.boardOpen || (state.synthesisId && pendingStatus(synthesisSnapshot?.status))) refreshGenerationView().catch(() => {});
   if (state.discoveryOpen || discoveryView?.active) refreshDiscoveryView().catch(() => {});

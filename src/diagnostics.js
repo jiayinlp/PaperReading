@@ -2,6 +2,12 @@ import { interpolate } from '../public/localization.js';
 
 // Stored job errors keep their original text. Translate known messages only when they are displayed.
 const english = new Map([
+  ['归纳方式有误。', 'Invalid synthesis mode.'],
+  ['所选论文都没有摘要，请先补充摘要。', 'None of these papers have abstracts. Add abstracts before screening.'],
+  ['精读需要可提取文字的 PDF，请调整入选列表。', 'Close reading requires PDFs with extractable text. Adjust the shortlist.'],
+  ['初筛结果有遗漏、重复或无效编号，请从看板重试。', 'Screening returned missing, duplicate or invalid paper numbers. Retry from the Summary board.'],
+  ['精读没有可在所引页定位的原句，请从看板重试。', 'No quote matched the cited PDF page. Retry from the Summary board.'],
+  ['请从已完成的初筛中重新确认精读论文。', 'Review your selection using a completed screening result.'],
   ['操作失败', 'The action failed.'],
   ['请使用 JSON 请求。', 'Send the request as JSON.'],
   ['请求内容太大。', 'The request is too large.'],

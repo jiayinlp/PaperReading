@@ -402,6 +402,12 @@ test('task history retains failures and rerun comments and caches a paper-set sy
     assert.deepEqual(await inspect(route), result);
     assert.equal(codex.calls.length, calls);
     assert.equal((await inspect('/summary-board?kind=synthesis')).tasks.length, 1);
+    // A draft saved by an older version can still be read, but not copied as valid.
+    app.library.run("UPDATE synthesis_results SET body = json_set(body, '$.relatedWork', 'Legacy [99]') WHERE id = ?", result.result.id);
+    const legacy = await inspect(route);
+    assert.equal(legacy.result.invalidCitations, true);
+    assert.equal(legacy.result.relatedWork, 'Legacy [99]');
+    assert.equal(codex.calls.length, calls);
   } finally {
     gate.resolve();
     await app?.close();
@@ -801,12 +807,13 @@ test('import, folder placement, cached batch summaries, explicit replacement, an
     assert.equal(duplicate.data.paper.addedAt, first.addedAt);
     assert.deepEqual(new Set(duplicate.data.paper.folders), new Set([folder.id, child.id]));
     const byTitle = await api('/papers/import', { link: 'https://publisher.example/alternate', folderId: child.id });
-    assert.equal(byTitle.status, 200);
-    assert.equal(byTitle.data.paper.id, first.id);
-    assert.equal(byTitle.data.paper.title, 'First paper');
-    assert.equal(byTitle.data.paper.sourceUrl, firstURL);
+    assert.equal(byTitle.status, 201);
+    assert.notEqual(byTitle.data.paper.id, first.id);
+    assert.equal(byTitle.data.similarId, first.id);
+    assert.equal(byTitle.data.paper.sourceUrl, 'https://publisher.example/alternate');
+    assert.deepEqual(await readFile(app.library.pdf(byTitle.data.paper.id).path), pdfFixture('Different bytes from publisher'));
     assert.deepEqual(await readFile(app.library.pdf(first.id).path), pdfFixture('First paper'));
-    assert.equal((await readdir(app.library.pdfDirectory)).length, 1);
+    assert.equal((await readdir(app.library.pdfDirectory)).length, 2);
     const wrongTitle = await api('/papers/import', { link: 'https://paper.example/third', expectedTitle: 'An unrelated title' });
     assert.equal(wrongTitle.status, 409);
     const second = (await api('/papers/import', { link: secondURL })).data.paper;
@@ -956,5 +963,135 @@ test('import, folder placement, cached batch summaries, explicit replacement, an
   } finally {
     await app?.close();
     await rm(directory, { force: true, recursive: true });
+  }
+});
+
+test('same title with distinct authors, DOIs and files keeps each DOI bound to its own PDF', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'paperreading-identities-'));
+  const importer = {
+    get: async url => {
+      if (url.includes('api.crossref.org')) return { url, body: Buffer.from('{}') };
+      const name = url.endsWith('/a') ? 'Alice' : 'Bob';
+      return url.endsWith('.pdf') ? { url, body: pdfFixture(url) } : { url, body: Buffer.from(
+        '<meta name="citation_title" content="Identical title"><meta name="citation_author" content="' + name + '">' +
+        '<meta name="citation_pdf_url" content="https://journal.example/' + name + '.pdf">') };
+    },
+    extract: importOptions.extract,
+  };
+  const app = makeApp({ directory, codex: new CodexFixture(), importer });
+  try {
+    const api = await listen(app);
+    const add = async suffix => (await api('/papers/import', { link: '10.1234/' + suffix, expectedTitle: 'Identical title' })).data;
+    const first = await add('a');
+    const second = await add('b');
+    assert.notEqual(first.paper.id, second.paper.id);
+    assert.equal(first.paper.authors[0].name, 'Alice');
+    assert.equal(second.paper.authors[0].name, 'Bob');
+    assert.equal(second.similarId, first.paper.id);
+    assert.equal((await add('b')).paper.id, second.paper.id);
+    assert.equal((await add('a')).paper.id, first.paper.id);
+    assert.equal((await api('/library')).data.papers.length, 2);
+  } finally {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('screening waits for confirmation, reads only the shortlist, retries from notes and preserves the last valid draft', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'paperreading-shortlist-'));
+  const codex = new CodexFixture();
+  const original = codex.generate.bind(codex);
+  const screens = [], reads = [];
+  let invalidQuote = true, invalidCite = false;
+  codex.generate = async (thread, input, choice, hooks) => {
+    if (hooks.schema.properties.reviews) {
+      screens.push(input.join('\n'));
+      return JSON.stringify({ reviews: JSON.parse(input[0]).map(({ number, title }) => ({
+        number, verdict: title === 'Third paper' ? 'exclude' : 'include', reason: 'Reason ' + number,
+      })) });
+    }
+    if (hooks.schema.properties.findings) {
+      const { title } = JSON.parse(input[0]);
+      assert.match(input[0], /Methods on the second page/);
+      assert.doesNotMatch(input[0], /from the publisher|问题来自原文/);
+      assert.equal(choice.model, 'example-b');
+      reads.push(title);
+      const bad = invalidQuote && reads.length === 2;
+      return JSON.stringify({ findings: [{ point: 'Method ' + title, page: bad ? 1 : 2, quote: 'Methods on the second page.' }],
+        limitations: 'One setting' });
+    }
+    if (hooks.schema.properties.relatedWork && invalidCite) {
+      return JSON.stringify({ overview: 'Intro', themes: [{ title: 'A', discussion: 'B', references: [1] }], gaps: 'C', relatedWork: '[99]' });
+    }
+    return original(thread, input, choice, hooks);
+  };
+  let app = makeApp({ directory, codex, importer: importOptions });
+  try {
+    let api = await listen(app);
+    const ids = [];
+    for (const name of ['first', 'second', 'third', 'fourth']) {
+      ids.push((await api('/papers/import', { link: 'https://paper.example/' + name })).data.paper.id);
+    }
+    const get = async path => (await api(path)).data;
+    const wait = (id, status = 'completed') => waitFor(() => get('/syntheses/' + id), r => r.status === status);
+    const plan = { mode: 'screen', ids: ids.slice(0, 3), focus: 'compare budgets', model: 'example-a' };
+    await api('/summaries', { ids: [ids[0]], model: 'example-a' });
+    const status = await waitFor(async () => (await api('/summaries/status', { ids: [ids[0]] })).data,
+      rows => rows[0]?.summaryStatus === 'completed');
+    assert.equal(status.length, 1);
+    assert.deepEqual(Object.keys(status[0]).sort(), ['id', 'summaryId', 'summaryStatus', 'summaryTier']);
+    const screen = await wait((await api('/syntheses', plan)).data.id);
+    assert.equal(screen.mode, 'screen');
+    assert.equal(screen.result.reviews.length, 3);
+    assert.match(screens[0], /from the publisher/);
+    assert.doesNotMatch(screens[0], /问题来自原文|Evidence on first|Methods on/);
+    assert.equal((await api('/syntheses', { ...plan, ids: plan.ids.toReversed() })).data.state, 'cached');
+    assert.equal(screens.length, 1);
+    assert.deepEqual(reads, []);
+    const deep = { mode: 'deep', ids: ids.slice(0, 2), screenId: screen.id, screenResultId: screen.result.id, model: 'example-b' };
+    assert.equal((await api('/syntheses', { ...deep, ids: [ids[0], ids[3]] })).status, 409);
+    assert.equal((await api('/syntheses', { ...deep, screenResultId: randomUUID() })).status, 409);
+    const start = (await api('/syntheses', deep)).data;
+    const failed = await wait(start.id, 'failed');
+    assert.match(failed.error, /原句/);
+    assert.equal(failed.result, null);
+    assert.deepEqual(new Set(reads), new Set(['First paper', 'Second paper']));
+    await app.close();
+    app = makeApp({ directory, codex, importer: importOptions });
+    api = await listen(app);
+    invalidQuote = false;
+    const retry = (await api('/summary-jobs/' + start.jobId + '/retry', {})).data;
+    const done = await wait(start.id);
+    assert.equal(done.result.readings.length, 2);
+    assert.equal(done.result.readings[0].findings[0].page, 2);
+    assert.equal(done.focus, plan.focus);
+    assert.equal(reads.length, 3);
+    assert.equal(reads[1], reads[2]);
+    const draft = codex.calls.find(call => call.kind === 'synthesis');
+    assert.match(draft.input[0], /Methods on the second page/);
+    assert.doesNotMatch(draft.input[0], /Third paper|Fourth paper/);
+    assert.equal((await api('/syntheses', deep)).data.state, 'cached');
+    invalidCite = true;
+    await api('/summary-jobs/' + retry.jobId + '/rerun', { confirmed: true, resultId: done.result.id, comment: 'Explain' });
+    const preserved = await wait(start.id, 'failed');
+    assert.equal(preserved.result.id, done.result.id);
+    assert.match(preserved.error, /引用编号/);
+    assert.equal(reads.length, 3);
+    assert.equal((await get('/papers/' + ids[0])).summary.id, status[0].summaryId);
+    assert.equal((await get('/papers/' + ids[1])).summary, null);
+    assert.equal((await get('/papers/' + ids[2])).summary, null);
+    // Overlapping selections share notes. A manual override may include the
+    // third paper, but a new selection must never pull in the fourth.
+    invalidCite = false;
+    const overlap = await Promise.all([[ids[0], ids[2]], [ids[1], ids[2]]].map(async selected => {
+      const next = await api('/syntheses', { ...deep, ids: selected });
+      return wait(next.data.id);
+    }));
+    assert(overlap.every(group => group.result.readings.length === 2));
+    assert.equal(reads.filter(title => title === 'Third paper').length, 1);
+    assert(!reads.includes('Fourth paper'));
+  } finally {
+    await app.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });

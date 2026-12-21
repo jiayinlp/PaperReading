@@ -22,13 +22,13 @@ export class Importer {
     options.signal?.throwIfAborted();
     if (folderId) this.library.folder(folderId);
     const source = identifySource(input);
-    const existing = this.library.titled(expectedTitle) || this.library.aliased(source.aliases);
+    const existing = this.library.aliased(source.aliases);
     if (existing && expectedTitle) checkTitle(this.library.paper(existing).title, expectedTitle);
     let result = { id: existing, existing: true };
     if (!existing) {
       const key = JSON.stringify([source.key, paperTitleKey(expectedTitle)]);
       const running = this.pending.get(key);
-      if (running) result = { ...await running, existing: true };
+      if (running) result = { id: (await running).id, existing: true };
       else {
         const task = this.collect(source, expectedTitle, options);
         this.pending.set(key, task);
@@ -36,7 +36,7 @@ export class Importer {
       }
     }
     if (folderId) this.library.place([result.id], 'copy', folderId);
-    return { paper: this.library.paper(result.id), existing: result.existing };
+    return { paper: this.library.paper(result.id), existing: result.existing, similarId: result.similarId ?? null };
   }
 
   async collect(source, expectedTitle, { signal, allowFallback = true, onNew } = {}) {
@@ -44,7 +44,7 @@ export class Importer {
     const download = await downloadPaper(source, get, allowFallback);
     signal?.throwIfAborted();
     const digest = sha256(download.bytes);
-    const existing = this.library.matchPaper({ aliases: download.aliases, digest });
+    const existing = this.library.matchPaper({ digest });
     if (existing) {
       if (expectedTitle) checkTitle(this.library.paper(existing).title, expectedTitle);
       return this.library.registerPaper(download, digest, null, null);
