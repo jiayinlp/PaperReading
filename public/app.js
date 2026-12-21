@@ -1,6 +1,7 @@
 import { changeLocale, locale, localizeDocument, t } from './i18n.js';
 import { dateLabel, dayKey, insidePeriod, periodBounds, publicationLabel } from './calendar.js';
 import { insightPanel, ProfileView } from './personal.js';
+import { chatBadge, chatHref, ChatHistory } from './chat-history.js';
 import { PaperReview } from './review.js';
 import { button, citationPages, el, field, icon, iconButton, safeURL } from './ui.js';
 import { readable } from './rich-text.js';
@@ -14,7 +15,7 @@ const state = {
   anchor: null, ascending: false, query: '', selection: new Set(),
   catalog: { models: [], auth: 'loading' }, paperId: null, paper: null, readerTab: 'card', pdfPage: null,
   boardOpen: false, discoveryOpen: false, profileOpen: false, profileKey: null, synthesisId: null, paperBackHref: null,
-  chatOpen: innerWidth >= 1050, sessions: [], sessionId: null, turns: [], sending: false,
+  historyHref: null, chatOpen: innerWidth >= 1050, sessions: [], sessionId: null, turns: [], sending: false,
   sessionMemory: new Map(), drafts: new Map(),
 };
 
@@ -166,7 +167,9 @@ function folderDialog(folder = null) {
 function renderSidebar() {
   byId('total-count').textContent = state.papers.length;
   byId('unfiled-count').textContent = state.papers.filter(paper => !paper.folders.length).length;
-  const focusedLocation = state.profileOpen ? 'profile' : state.discoveryOpen ? 'discovery' : state.boardOpen || state.synthesisId ? 'summaries' : state.location;
+  renderChatCount();
+  const focusedLocation = state.historyHref ? 'chats' : state.profileOpen ? 'profile' : state.discoveryOpen ? 'discovery' :
+    state.boardOpen || state.synthesisId ? 'summaries' : state.location;
   document.querySelectorAll('[data-location]').forEach(item => {
     if (item.dataset.location === focusedLocation) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
@@ -185,7 +188,7 @@ function renderSidebar() {
 function breadcrumbs() {
   const target = byId('breadcrumbs');
   if (state.paperId) {
-    const back = state.paperBackHref ? ({ '#summaries': t('board.back'), '#discovery': t('discovery.back') }[state.paperBackHref] || t('synthesis.back')) :
+    const back = state.paperBackHref?.startsWith('#chats') ? t('history.back') : state.paperBackHref ? ({ '#summaries': t('board.back'), '#discovery': t('discovery.back') }[state.paperBackHref] || t('synthesis.back')) :
       state.reviewTab ? t('review.back') : t('library.back');
     target.replaceChildren(el('a', { href: libraryReturnHref(), class: 'crumb-back', 'aria-label': back, onclick: event => {
       event.preventDefault();
@@ -198,6 +201,8 @@ function breadcrumbs() {
     el('span', { class: 'crumb-title' }, t('synthesis.name')));
   } else if (state.boardOpen) {
     target.replaceChildren(el('span', { class: 'crumb-title' }, t('board.name')));
+  } else if (state.historyHref) {
+    target.replaceChildren(el('span', { class: 'crumb-title' }, t('history.title')));
   } else if (state.profileOpen) {
     target.replaceChildren(el('span', { class: 'crumb-title' }, t('profile.title')));
   } else if (state.discoveryOpen) {
@@ -373,7 +378,7 @@ function renderList(papers) {
         el('div', { class: 'paper-row-text' },
           el('a', { href: query, class: 'paper-link', title: paper.title }, paper.title),
           el('div', { class: 'paper-subline' }, el('span', { title: authors.join(t('common.listSeparator')) }, subtitle),
-            authors.length ? el('span', { class: 'source-name' }, sourceName(paper)) : null)))),
+            authors.length ? el('span', { class: 'source-name' }, sourceName(paper)) : null, chatBadge(paper))))),
       el('td', { class: 'date-cell' }, el('time', { datetime: paper.addedAt, title: localDate(paper.addedAt, true) }, localDate(paper.addedAt))),
       el('td', { class: 'status-cell' }, statusBadge(paper)),
       el('td', { class: 'more-cell' }, menu));
@@ -388,7 +393,7 @@ function renderList(papers) {
 }
 
 function renderLibrary() {
-  if (state.paperId || state.boardOpen || state.discoveryOpen || state.profileOpen || state.synthesisId) return;
+  if (state.paperId || state.historyHref || state.boardOpen || state.discoveryOpen || state.profileOpen || state.synthesisId) return;
   const { scoped, result } = filteredPapers();
   const inReview = !!state.reviewTab;
   const count = result.length !== scoped.length ? t('library.filteredCount', { visible: result.length, total: scoped.length }) :
@@ -1383,9 +1388,23 @@ function renderMessages(resetScroll = false) {
     props.push(el('div', { class: 'assistant-message' }, top, body,
       busy ? el('p', { class: 'answer-pending' }, el('span', { class: 'spinner' }), turn.status === 'queued' ? t('chat.waiting') : t('chat.generating')) : null,
       turn.error ? el('p', { class: 'inline-error' }, turn.error) : null));
-    return el('div', { class: 'exchange' }, props);
+    return el('div', { class: 'exchange', 'data-exchange': turn.id }, props);
   }));
   if (atEnd || resetScroll) list.scrollTop = list.scrollHeight;
+}
+
+function renderChatCount() {
+  byId('chat-count').textContent = state.papers.reduce((sum, paper) => sum + paper.sessionCount, 0);
+}
+
+// Keep badges current after sending a first question or creating a branch.
+function syncPaperChats() {
+  const paper = state.papers.find(item => item.id === state.paperId);
+  if (!paper) return;
+  const chats = state.sessions.filter(session => session.hasMessages);
+  paper.sessionCount = chats.length;
+  paper.onlySessionId = chats.length === 1 ? chats[0].id : null;
+  renderChatCount();
 }
 
 function applyConversation(data, reset = false) {
@@ -1395,8 +1414,11 @@ function applyConversation(data, reset = false) {
   state.turns = data.turns;
   const index = state.sessions.findIndex(session => session.id === data.session.id);
   const update = index < 0 || state.sessions[index].title !== data.session.title;
-  if (index >= 0) state.sessions[index] = data.session;
-  else state.sessions.unshift(data.session);
+  const session = { ...data.session, hasMessages: data.turns.length > 0 };
+  const recount = state.sessions[index]?.hasMessages !== session.hasMessages;
+  if (index >= 0) state.sessions[index] = session;
+  else state.sessions.unshift(session);
+  if (recount) syncPaperChats();
   if (changed) renderMessages(reset);
   if (reset || update || wasBusy !== sessionIsBusy()) renderSessionToolbar();
   updateComposer();
@@ -1413,6 +1435,10 @@ async function loadConversation(id, reset = false) {
 async function selectSession(id, data = null) {
   if (state.sessionId !== id) state.drafts.set(chatKey(), byId('question').value);
   state.sessionId = id;
+  if (id && location.hash.startsWith('#paper/' + state.paperId + '/chat/') &&
+      !location.hash.startsWith(chatHref(state.paperId, id))) {
+    history.replaceState(history.state, '', chatHref(state.paperId, id));
+  }
   state.sessionMemory.set(state.paperId, id);
   save('sessions', [...state.sessionMemory], sessionStorage);
   if (!data) {
@@ -1429,12 +1455,25 @@ async function selectSession(id, data = null) {
   else if (id) await loadConversation(id, true);
 }
 
-async function loadSessions(paperId) {
+let sessionRequest;
+async function loadSessions(paperId, requested, turnId) {
+  const request = sessionRequest = Symbol();
   const sessions = await api('/papers/' + paperId + '/sessions');
-  if (state.paperId !== paperId) return;
+  if (sessionRequest !== request || state.paperId !== paperId) return;
   state.sessions = sessions;
-  const memory = state.sessionMemory.get(paperId);
-  await selectSession(sessions.some(item => item.id === memory) ? memory : sessions[0]?.id || null);
+  syncPaperChats();
+  const preferred = requested || state.sessionMemory.get(paperId);
+  const match = sessions.find(item => item.id === preferred);
+  if (requested && !match) {
+    await selectSession(null);
+    throw new Error(t('history.missing'));
+  }
+  await selectSession(match?.id || sessions[0]?.id || null);
+  if (turnId && sessionRequest === request && state.sessionId === requested) {
+    const exchange = $('#messages [data-exchange="' + turnId + '"]');
+    exchange?.classList.add('history-match');
+    exchange?.scrollIntoView({ block: 'start' });
+  }
 }
 
 async function newSession() {
@@ -1556,15 +1595,26 @@ function route() {
   const view = restoredView;
   restoredView = null;
   const hash = location.hash.slice(1);
-  const readRoute = hash.match(/^paper\/([a-f0-9-]{36})(?:\/page\/(\d+))?$/i);
+  const readRoute = hash.match(/^paper\/([a-f0-9-]{36})(?:\/page\/(\d+)|\/chat\/([a-f0-9-]{36})(?:\/turn\/([a-f0-9-]{36}))?)?$/i);
   const readId = readRoute?.[1];
   const page = Number(readRoute?.[2]) || null;
+  const sessionId = readRoute?.[3];
+  const turnId = readRoute?.[4];
   if (readId) {
-    if (state.paperId === readId) { if (page) showPdf(page); return; }
+    if (state.paperId === readId) {
+      if (page) showPdf(page);
+      if (sessionId) {
+        toggleChat(true);
+        loadSessions(readId, sessionId, turnId).catch(fail);
+      }
+      return;
+    }
     if (state.paperId) state.drafts.set(chatKey(), byId('question').value);
     if (view) state.paperBackHref = view.paperBackHref;
-    else if (!state.paperId) state.paperBackHref = state.discoveryOpen ? '#discovery' : state.boardOpen ? '#summaries' :
-      state.synthesisId ? '#synthesis/' + state.synthesisId : null;
+    else if (!state.paperId) state.paperBackHref = state.historyHref || (state.discoveryOpen ? '#discovery' : state.boardOpen ? '#summaries' :
+      state.synthesisId ? '#synthesis/' + state.synthesisId : null);
+    state.historyHref = null;
+    chatHistory.close();
     state.boardOpen = false;
     state.discoveryOpen = false;
     state.profileOpen = false;
@@ -1578,6 +1628,7 @@ function route() {
     state.readerTab = view?.readerTab || (page ? 'pdf' : 'card');
     state.pdfPage = view?.pdfPage ?? page;
     if (view) state.chatOpen = view.chatOpen;
+    else if (sessionId) state.chatOpen = true;
     else if (innerWidth < 1050) state.chatOpen = false;
     byId('question').value = state.drafts.get(chatKey()) || '';
     delete byId('chat-error').dataset.manual;
@@ -1598,7 +1649,7 @@ function route() {
       const back = button(t('library.back'), 'back', () => navigate(libraryReturnHref()), { kind: 'quiet' });
       byId('paper-card').replaceChildren(el('div', { class: 'empty compact' }, el('h2', {}, error.message), back));
     });
-    loadSessions(readId).catch(fail);
+    loadSessions(readId, sessionId, turnId).catch(fail);
   } else {
     if (state.paperId) state.drafts.set(chatKey(), byId('question').value);
     if (state.paperId) closePdfReader();
@@ -1606,6 +1657,12 @@ function route() {
     state.paper = null;
     state.sessionId = null;
     state.paperBackHref = null;
+    const chatPath = hash.match(/^chats(?:\/([a-f0-9-]{36}))?$/i);
+    state.historyHref = chatPath ? '#' + hash : null;
+    if (chatPath) {
+      paperReview.unmountCard();
+      chatHistory.open(chatPath[1] || null, view?.chatHistory);
+    } else chatHistory.close();
     state.boardOpen = hash === 'summaries';
     state.discoveryOpen = hash === 'discovery';
     const profilePath = hash.match(/^profile(?:\/([a-f0-9-]{36}))?$/i);
@@ -1624,7 +1681,7 @@ function route() {
     byId('discovery-view').hidden = !state.discoveryOpen;
     byId('summary-board-view').hidden = !state.boardOpen;
     byId('synthesis-view').hidden = !state.synthesisId;
-    byId('library-view').hidden = !!(state.boardOpen || state.discoveryOpen || state.profileOpen || state.synthesisId);
+    byId('library-view').hidden = !!(state.historyHref || state.boardOpen || state.discoveryOpen || state.profileOpen || state.synthesisId);
     renderSidebar();
     breadcrumbs();
     renderLibrary();
@@ -1640,6 +1697,7 @@ function route() {
   closeNav();
 }
 
+const chatHistory = new ChatHistory(byId('chat-history'), { api, date: localDate, modelName });
 const paperReview = new PaperReview(byId('review-view'), {
   href: reviewHref, render: renderLibrary, onError: fail, sourceName, publicationTime,
   loadPaper: (id, signal) => api('/papers/' + id, { signal }),
@@ -1659,6 +1717,7 @@ languageSelect.addEventListener('change', () => {
   if (languageSelect.value === locale) return;
   const { query, period, anchor, ascending, paperBackHref, readerTab, pdfPage, chatOpen, selection, drafts } = state;
   save('language-view', { hash: location.hash, query, period, anchor, ascending, paperBackHref, readerTab, pdfPage, chatOpen,
+    chatHistory: state.historyHref ? chatHistory.remember() : null,
     selection: [...selection], drafts: [...drafts], profile: profileView.remember(), discovery: state.discoveryOpen ? discoveryView?.viewState() : null }, sessionStorage);
   changeLocale(languageSelect.value);
 });
@@ -1735,6 +1794,7 @@ setInterval(() => { if (!document.hidden) syncModels(); }, 4 * 60_000);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   loadLibrary().catch(() => {});
+  if (state.historyHref) chatHistory.refresh();
   if (state.paperId) loadPaper(state.paperId).catch(() => {});
   if (state.sessionId) loadConversation(state.sessionId).catch(() => {});
   if (state.boardOpen || state.synthesisId) refreshGenerationView().catch(() => {});

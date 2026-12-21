@@ -33,6 +33,7 @@ const assets = new Map([
   ['/katex/katex.min.css', ['katex.min.css', 'text/css', 'node_modules/katex/dist']],
   ['/calendar.js', ['calendar.js', 'text/javascript; charset=utf-8']],
   ['/personal.js', ['personal.js', 'text/javascript; charset=utf-8']],
+  ['/chat-history.js', ['chat-history.js', 'text/javascript; charset=utf-8']],
   ['/review.js', ['review.js', 'text/javascript; charset=utf-8']],
   ['/summary-board.js', ['summary-board.js', 'text/javascript; charset=utf-8']],
   ['/daily-discovery.js', ['daily-discovery.js', 'text/javascript; charset=utf-8']],
@@ -322,6 +323,12 @@ export function makeApp({ directory = resolve(process.env.PAPERREADING_DATA || j
             screenResultId: mode === 'deep' ? id(screenResultId) : null }), 202);
       }
       if (read && parts[0] === 'syntheses' && parts.length === 2) return respond(library.synthesis(id(parts[1])));
+      if (read && route === '/api/sessions') {
+        const page = Number(url.searchParams.get('page') || 1);
+        requireValue(Number.isInteger(page) && page >= 1 && page <= 100_000, '请求格式有误。');
+        const query = optionalText(url.searchParams.get('q'), 200, '搜索词最多 200 字。');
+        return respond(library.chatHistory({ query, page, paperId: optionalId(url.searchParams.get('paperId')) }));
+      }
       if (parts[0] === 'sessions' && parts[1]) {
         const sessionId = id(parts[1]);
         if (read && parts.length === 2) return respond(research.conversation(sessionId));

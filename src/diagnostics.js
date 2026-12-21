@@ -2,6 +2,7 @@ import { interpolate } from '../public/localization.js';
 
 // Stored job errors keep their original text. Translate known messages only when they are displayed.
 const english = new Map([
+  ['搜索词最多 200 字。', 'Search terms can contain up to 200 characters.'],
   ['请填写有效的发表时间，例如 2025、2025-06 或 2025-06-18。', 'Enter a valid publication date such as 2025, 2025-06 or 2025-06-18.'],
   ['请先填写并保存研究画像。', 'Fill out and save your research profile first.'],
   ['研究画像已更新，请刷新后确认。', 'Your profile has changed. Refresh and confirm the new version.'],

@@ -48,6 +48,19 @@ function mapPaper(row) {
   };
 }
 
+// Keep long replies and citation anchors out of the cross-paper history.
+function chatPreview(turn, query, title) {
+  const parts = [turn.question, ...json(turn.citations, []).flatMap(c => [c.note, c.quote]), turn.answer].filter(Boolean);
+  const needle = query.toLowerCase();
+  const duplicate = turn.question && label(turn.question, 34) === title;
+  const text = (needle && parts.find(part => part.toLowerCase().includes(needle))) ||
+    (duplicate && turn.answer) || parts[0] || '';
+  const index = Math.max(0, text.toLowerCase().indexOf(needle));
+  const start = Math.max(0, index - 40);
+  const end = start + Math.max(160, needle.length + 65);
+  return (start ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ').trim() + (text.length > end ? '…' : '');
+}
+
 function mapSession(row) {
   return row && {
     id: row.id,
@@ -367,7 +380,18 @@ export class Library {
       LEFT JOIN paper_folders pf ON pf.folder_id = f.id GROUP BY f.id ORDER BY f.name COLLATE NOCASE
     `);
     const insights = this.insightStatuses();
-    for (const paper of papers) Object.assign(paper, insights.get(paper.id));
+    const chats = new Map(this.all(`
+      SELECT paper_id AS paperId, COUNT(*) AS sessionCount,
+        CASE WHEN COUNT(*) = 1 THEN MIN(id) END AS onlySessionId
+      FROM sessions s WHERE EXISTS (SELECT 1 FROM chat_turns WHERE session_id = s.id)
+      GROUP BY paper_id
+    `).map(row => [row.paperId, row]));
+    for (const paper of papers) {
+      const chat = chats.get(paper.id);
+      paper.sessionCount = chat?.sessionCount || 0;
+      paper.onlySessionId = chat?.onlySessionId || null;
+      Object.assign(paper, insights.get(paper.id));
+    }
     const profile = savedProfile(this);
     return { papers, folders, profileKey: snapshot(profile)?.key ?? null };
   }
@@ -836,8 +860,49 @@ export class Library {
     this.run("UPDATE summary_jobs SET status = 'failed', error = ?, finished_at = ? WHERE id = ? AND status = 'running'", error, now(), id);
   }
 
+  chatHistory({ paperId = null, query = '', page = 1 } = {}) {
+    const size = 25;
+    const paper = paperId && this.get('SELECT title FROM papers WHERE id = ?', paperId);
+    requireValue(!paperId || paper, '找不到这篇论文。', 404);
+    // Search literal text, including quotes and notes but never coordinates or internal IDs.
+    // An empty query only needs the (session_id, position) index for the turn counts.
+    const match = query ? `MAX(CASE WHEN instr(lower(t.question), lower($q))
+      OR instr(lower(t.answer), lower($q))
+      OR EXISTS (SELECT 1 FROM json_each(t.citations) c WHERE
+        instr(lower(c.value ->> 'quote'), lower($q)) OR instr(lower(c.value ->> 'note'), lower($q)))
+      THEN t.position END)` : 'NULL';
+    const rows = this.all(`
+      WITH turns AS (
+        SELECT t.session_id, COUNT(*) AS turnCount, MAX(t.position) AS latest, ${match} AS hit
+        FROM chat_turns t
+        ${paperId ? 'WHERE t.session_id IN (SELECT id FROM sessions WHERE paper_id = $paper)' : ''}
+        GROUP BY t.session_id
+      )
+      SELECT s.id, s.title, s.parent_id AS parentId, s.paper_id AS paperId, p.title AS paperTitle,
+        s.updated_at AS updatedAt, turns.turnCount, turns.hit, turns.latest
+      FROM turns JOIN sessions s ON s.id = turns.session_id JOIN papers p ON p.id = s.paper_id
+      ${query ? 'WHERE turns.hit IS NOT NULL OR instr(lower(s.title), lower($q)) OR instr(lower(p.title), lower($q))' : ''}
+      ORDER BY s.updated_at DESC, s.rowid DESC
+    `, { ...(query && { $q: query }), ...(paperId && { $paper: paperId }) });
+    const pages = Math.max(1, Math.ceil(rows.length / size));
+    page = Math.min(page, pages);
+    const detail = this.db.prepare(`
+      SELECT t.id, t.question, t.answer, t.citations, last.model, last.status
+      FROM chat_turns t JOIN chat_turns last ON last.session_id = t.session_id
+      WHERE t.session_id = ? AND t.position = ? AND last.position = ?`);
+    const items = rows.slice((page - 1) * size, page * size).map(({ hit, latest, ...session }) => {
+      const turn = detail.get(session.id, hit ?? latest, latest);
+      return { ...session, model: turn.model, status: turn.status, preview: chatPreview(turn, query, session.title),
+        matchTurnId: hit == null ? null : turn.id };
+    });
+    return { items, total: rows.length, paperCount: new Set(rows.map(row => row.paperId)).size,
+      page, pages, paperTitle: paper?.title ?? null };
+  }
+
   sessions(paperId) {
-    return this.all('SELECT * FROM sessions WHERE paper_id = ? ORDER BY updated_at DESC, id', paperId).map(mapSession);
+    return this.all(`SELECT s.*, EXISTS (SELECT 1 FROM chat_turns WHERE session_id = s.id) AS has_messages
+      FROM sessions s WHERE paper_id = ? ORDER BY updated_at DESC, s.rowid DESC`, paperId)
+      .map(row => ({ ...mapSession(row), hasMessages: !!row.has_messages }));
   }
 
   session(id) {

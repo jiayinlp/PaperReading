@@ -1,3 +1,4 @@
+import { chatBadge } from './chat-history.js';
 import { reasonLine } from './personal.js';
 import { t } from './i18n.js';
 import { button, el, icon } from './ui.js';
@@ -148,7 +149,7 @@ export class PaperReview {
       this.remaining.textContent = t('review.remaining', { count: queue.length });
       this.controls.forEach(control => { control.disabled = this.saving.has(next.id); });
       this.stack.classList.toggle('has-next', queue.length > 1);
-      const version = JSON.stringify([next.id, next.publishedAt, next.summaryId, next.summaryStatus, next.insightJobId, next.insightStatus,
+      const version = JSON.stringify([next.id, next.sessionCount, next.onlySessionId, next.publishedAt, next.summaryId, next.summaryStatus, next.insightJobId, next.insightStatus,
         this.ranked && this.ranking.get(next.id)?.reason]);
       if (this.mounted !== version) this.showCard(next, version);
       return;
@@ -181,7 +182,7 @@ export class PaperReview {
         el('div', { class: 'review-card-meta' },
           el('div', { class: 'review-source-line' },
             el('span', { class: 'review-card-source' }, icon('file'), this.options.sourceName(paper)),
-            this.options.publicationTime(paper)),
+            this.options.publicationTime(paper), chatBadge(paper)),
           el('a', { href, class: 'review-paper-open' }, t('reader.openPaper'), icon('arrow'))),
         this.ranked && reasonLine(this.ranking.get(paper.id)?.reason),
         el('h2', { id: 'review-card-title', title: paper.title }, paper.title),
@@ -255,7 +256,7 @@ export class PaperReview {
   }
 
   showHistory(papers, mode) {
-    const key = JSON.stringify([mode, papers.map(paper => [paper.id, paper.title, paper.publishedAt, paper.preferenceNote, paper.authors.map(author => author.name), this.saving.has(paper.id)])]);
+    const key = JSON.stringify([mode, papers.map(paper => [paper.id, paper.title, paper.sessionCount, paper.onlySessionId, paper.publishedAt, paper.preferenceNote, paper.authors.map(author => author.name), this.saving.has(paper.id)])]);
     if (this.historyKey === key) return;
     this.historyKey = key;
     const other = mode === 'like' ? 'dislike' : 'like';
@@ -269,7 +270,7 @@ export class PaperReview {
           el('p', { class: 'review-source-line' },
             el('span', {}, paper.authors.slice(0, 3).map(author => author.name).join(t('common.listSeparator')) +
               (paper.authors.length > 3 ? t('common.etAl') : '') || this.options.sourceName(paper)),
-            this.options.publicationTime(paper)),
+            this.options.publicationTime(paper), chatBadge(paper)),
           paper.preferenceNote ? el('p', { class: 'preference-note' }, paper.preferenceNote) : null),
         el('div', { class: 'review-history-actions' },
           button(t('rec.reason'), 'edit', () => this.options.reason(paper), { kind: 'quiet', disabled }),

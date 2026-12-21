@@ -201,6 +201,7 @@ test('the reader serves local Markdown, math and font assets without exposing en
     const origin = 'http://127.0.0.1:' + app.server.address().port;
     for (const [path, type] of [
       ['/rich-text.js', 'text/javascript'],
+      ['/chat-history.js', 'text/javascript'],
       ['/node_modules/marked/lib/marked.esm.js', 'text/javascript'],
       ['/node_modules/katex/dist/katex.mjs', 'text/javascript'],
       ['/katex/katex.min.css', 'text/css'],
@@ -966,6 +967,74 @@ test('import, folder placement, cached batch summaries, explicit replacement, an
     await app?.close();
     await rm(directory, { force: true, recursive: true });
   }
+});
+
+test('chat history searches nonempty sessions across papers and returns the matching turn without model calls', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'paperreading-chat-history-'));
+  const codex = new CodexFixture();
+  const app = makeApp({ directory, codex, importer: importOptions });
+  t.after(async () => { await app.close(); await rm(directory, { recursive: true, force: true }); });
+  const api = await listen(app);
+  const { library } = app;
+  const first = (await api('/papers/import', { link: 'https://example.org/first' })).data.paper;
+  const second = (await api('/papers/import', { link: 'https://example.org/second' })).data.paper;
+  const history = async (query = '', paperId, page = 1) => {
+    const params = new URLSearchParams({ q: query, page });
+    if (paperId) params.set('paperId', paperId);
+    const response = await api('/sessions?' + params);
+    assert.equal(response.status, 200);
+    return response.data;
+  };
+  const add = (session, question, answer, citations = []) => {
+    const turn = library.queueChat(session, { id: randomUUID(), question, model: 'example-a',
+      tier: 'default', contextKey: 'internal-context', citations });
+    library.storeChat(library.claimNextChat(), answer);
+    return turn.id;
+  };
+  library.saveSession(first.id, 'Only a draft');
+  assert.equal((await history()).total, 0);
+  const session = library.saveSession(first.id, 'New chat', null, 'internal-thread');
+  const initial = add(session, '如何验证结论？', 'x'.repeat(300) + ' HiddenResult ' + 'y'.repeat(300),
+    [{ quote: '95%_confidence', note: '检验条件', anchors: [{ page: 1, rects: [[0, 0, 1, 1]] }] }]);
+  library.renameSession(session.id, 'Methods and evidence');
+  const latest = add(library.session(session.id), '后续问题', 'Later reply');
+  const other = library.saveSession(second.id, 'Other session');
+  add(other, 'What is the baseline?', 'Basic comparison');
+  const branch = library.saveBranch(session, library.turns(session.id).slice(0, 1), null, 'en');
+  const result = await history();
+  assert.deepEqual([result.total, result.paperCount], [3, 2]);
+  assert.deepEqual(result.items.map(item => item.id), [branch.id, other.id, session.id]);
+  assert.equal(result.items[0].parentId, session.id);
+  assert.equal(result.items[2].turnCount, 2);
+  assert.equal(result.items[2].preview, '后续问题');
+  assert.equal(result.items[2].matchTurnId, null);
+  assert.doesNotMatch(JSON.stringify(result), /internal-context|internal-thread|rects|Only a draft/);
+  const papers = (await api('/library')).data.papers;
+  const one = papers.find(paper => paper.id === first.id);
+  const two = papers.find(paper => paper.id === second.id);
+  assert.deepEqual([one.sessionCount, one.onlySessionId, two.sessionCount, two.onlySessionId], [2, null, 1, other.id]);
+  assert.doesNotMatch(JSON.stringify(papers), /HiddenResult|internal-context|检验条件|后续问题/);
+  const matches = await history('hiddenresult');
+  assert.equal(matches.total, 2);
+  assert.ok(matches.items.every(item => item.matchTurnId === initial && item.preview.includes('HiddenResult') && item.preview.length < 170));
+  assert.equal((await history('后续')).items[0].matchTurnId, latest);
+  assert.equal((await history('检验条件')).total, 2);
+  assert.equal((await history('%_')).total, 2);
+  assert.equal((await history('rects')).total, 0);
+  assert.equal((await history('FIRST PAPER')).total, 2);
+  assert.equal((await history('METHODS AND EVIDENCE')).items[0].id, session.id);
+  assert.equal((await history('', first.id)).total, 2);
+  assert.equal((await history('hiddenresult', second.id)).total, 0);
+  assert.equal((await api('/sessions?page=0')).status, 400);
+  assert.equal((await api('/sessions?q=' + 'z'.repeat(201))).status, 400);
+  assert.equal((await api('/sessions?paperId=invalid')).status, 400);
+  assert.equal((await api('/sessions?paperId=' + randomUUID())).status, 404);
+  for (let n = 0; n < 24; n++) add(library.saveSession(second.id, 'Chat ' + n), 'Another question', 'Answer');
+  const page1 = await history();
+  const page2 = await history('', null, 2);
+  assert.deepEqual([page1.pages, page1.items.length, page2.items.length], [2, 25, 2]);
+  assert.equal(new Set([...page1.items, ...page2.items].map(row => row.id)).size, 27);
+  assert.equal(codex.calls.length, 0);
 });
 
 test('same title with distinct authors, DOIs and files keeps each DOI bound to its own PDF', async () => {
